@@ -7,9 +7,12 @@
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
 + (id)animojiNamed:(NSString *)name;
++ (id)renderer;
 - (NSString *)effectID;
 - (id)avatar;
 - (void)setAvatar:(id)avatar;
+- (void)setFaceTracker:(id)faceTracker;
+- (void)setEnableDepthMask:(BOOL)enable withFlippedDepth:(BOOL)flipped;
 @end
 
 static os_log_t cmf_log(void) {
@@ -61,38 +64,87 @@ static NSURL *cmf_storeLocationInstance(id self, SEL _cmd) {
     return cmf_localStoreURL();
 }
 
-static id (*orig_createNewRendererForPuppet)(id self, SEL _cmd, id puppet) = NULL;
-
-static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
-    id renderer = orig_createNewRendererForPuppet ? orig_createNewRendererForPuppet(self, _cmd, puppet) : nil;
-    if (!renderer) {
+static id cmf_loadBuiltinAnimoji(NSString *effectID) {
+    if (effectID.length == 0) {
+        return nil;
+    }
+    Class animojiCls = NSClassFromString(@"AVTAnimoji");
+    SEL animojiNamedSel = NSSelectorFromString(@"animojiNamed:");
+    if (!animojiCls || ![animojiCls respondsToSelector:animojiNamedSel]) {
+        os_log_error(cmf_log(), "Missing AVTAnimoji/animojiNamed: for effectID=%{public}@", effectID);
         return nil;
     }
 
-    SEL getAvatarSel = NSSelectorFromString(@"avatar");
-    SEL setAvatarSel = NSSelectorFromString(@"setAvatar:");
-    id currentAvatar = ([renderer respondsToSelector:getAvatarSel]) ? [renderer avatar] : nil;
-
-    if (!currentAvatar && puppet && [puppet respondsToSelector:NSSelectorFromString(@"effectID")]) {
-        NSString *effectID = [puppet effectID];
-        Class animojiCls = NSClassFromString(@"AVTAnimoji");
-        SEL animojiNamedSel = NSSelectorFromString(@"animojiNamed:");
-        if (effectID.length > 0 && animojiCls && [animojiCls respondsToSelector:animojiNamedSel]) {
-            id animoji = [animojiCls animojiNamed:effectID];
-            if (!animoji) {
-                animoji = [animojiCls animojiNamed:effectID.lowercaseString];
-            }
-            if (animoji && [renderer respondsToSelector:setAvatarSel]) {
-                [renderer setAvatar:animoji];
-                os_log_info(cmf_log(), "Loaded built-in AVTAnimoji for effectID=%{public}@", effectID);
-            } else {
-                os_log_error(cmf_log(), "AVTAnimoji animojiNamed: returned nil for effectID=%{public}@", effectID);
-            }
-        } else {
-            os_log_error(cmf_log(), "Missing AVTAnimoji/animojiNamed: or empty effectID=%{public}@", effectID);
+    id animoji = [animojiCls animojiNamed:effectID];
+    if (!animoji) {
+        animoji = [animojiCls animojiNamed:effectID.lowercaseString];
+    }
+    if (!animoji && [effectID containsString:@"."]) {
+        NSString *tail = effectID.pathExtension;
+        if (tail.length > 0) {
+            animoji = [animojiCls animojiNamed:tail.lowercaseString];
         }
     }
-    return renderer;
+    if (animoji) {
+        os_log_info(cmf_log(), "Loaded built-in AVTAnimoji (%{public}@) for effectID=%{public}@", NSStringFromClass([animoji class]), effectID);
+    } else {
+        os_log_error(cmf_log(), "AVTAnimoji animojiNamed: returned nil for effectID=%{public}@", effectID);
+    }
+    return animoji;
+}
+
+static id (*orig_createNewRendererForPuppet)(id self, SEL _cmd, id puppet) = NULL;
+
+static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
+    NSString *effectID = (puppet && [puppet respondsToSelector:NSSelectorFromString(@"effectID")])
+        ? [puppet effectID]
+        : nil;
+
+    // If a dataRepresentation-backed avatar loaded normally, keep the original renderer.
+    id origRenderer = orig_createNewRendererForPuppet ? orig_createNewRendererForPuppet(self, _cmd, puppet) : nil;
+    SEL getAvatarSel = NSSelectorFromString(@"avatar");
+    if (origRenderer && [origRenderer respondsToSelector:getAvatarSel] && [origRenderer avatar]) {
+        return origRenderer;
+    }
+
+    id animoji = cmf_loadBuiltinAnimoji(effectID);
+    if (!animoji) {
+        return origRenderer;
+    }
+
+    // Build a fresh AVTRenderer in the exact order Clips expects:
+    // renderer -> setAvatar: -> setFaceTracker: -> setEnableDepthMask:withFlippedDepth:
+    Class rendererCls = NSClassFromString(@"AVTRenderer");
+    Class trackerCls = NSClassFromString(@"AVTFaceTracker");
+    SEL rendererSel = NSSelectorFromString(@"renderer");
+    SEL setAvatarSel = NSSelectorFromString(@"setAvatar:");
+    SEL setTrackerSel = NSSelectorFromString(@"setFaceTracker:");
+    SEL setDepthSel = NSSelectorFromString(@"setEnableDepthMask:withFlippedDepth:");
+
+    if (rendererCls && [rendererCls respondsToSelector:rendererSel]) {
+        id freshRenderer = [rendererCls renderer];
+        if (freshRenderer) {
+            if ([freshRenderer respondsToSelector:setAvatarSel]) {
+                [freshRenderer setAvatar:animoji];
+            }
+            if (trackerCls && [freshRenderer respondsToSelector:setTrackerSel]) {
+                id tracker = [[trackerCls alloc] init];
+                [freshRenderer setFaceTracker:tracker];
+            }
+            if ([freshRenderer respondsToSelector:setDepthSel]) {
+                [freshRenderer setEnableDepthMask:YES withFlippedDepth:YES];
+            }
+            os_log_info(cmf_log(), "Built fresh AVTRenderer for effectID=%{public}@", effectID);
+            return freshRenderer;
+        }
+    }
+
+    // Fallback: attach directly to the original renderer.
+    if (origRenderer && [origRenderer respondsToSelector:setAvatarSel]) {
+        [origRenderer setAvatar:animoji];
+        os_log_info(cmf_log(), "Fallback: attached AVTAnimoji to existing renderer for effectID=%{public}@", effectID);
+    }
+    return origRenderer;
 }
 
 #pragma mark - Helpers
