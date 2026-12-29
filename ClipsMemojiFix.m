@@ -446,10 +446,27 @@ static void cmf_setEnableDepthMask(id self, SEL _cmd, BOOL enable, BOOL flipped)
 
 static id (*orig_createNewRendererForPuppet)(id self, SEL _cmd, id puppet) = NULL;
 
+static NSString *cmf_nodeSummary(id node) {
+    if (!node) return @"nil";
+    NSMutableString *s = [NSMutableString stringWithString:[node description]];
+    if ([node respondsToSelector:@selector(childNodes)]) {
+        for (id ch in [node childNodes]) {
+            [s appendFormat:@"\n  ch:%@", [ch description]];
+            if ([ch respondsToSelector:@selector(childNodes)]) {
+                for (id gch in [ch childNodes]) {
+                    [s appendFormat:@"\n    gch:%@", [gch description]];
+                }
+            }
+        }
+    }
+    return s;
+}
+
 static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     NSString *effectID = (puppet && [puppet respondsToSelector:NSSelectorFromString(@"effectID")])
         ? [puppet effectID] : nil;
     if (effectID) gLastEffectID = [effectID copy];
+    gTraceNextFrames = 5;
     id origRenderer = orig_createNewRendererForPuppet ? orig_createNewRendererForPuppet(self, _cmd, puppet) : nil;
     if (origRenderer) gLastRenderer = origRenderer;
 
@@ -537,7 +554,7 @@ static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id fr
     void (^origBlock)(void *) = (void (^)(void *))completion;
     void (^wrapped)(void *) = ^(void *pixelBuffer) {
         BOOL hit = cmf_quickCheckNonZero(pixelBuffer);
-        if (periodic || hit) {
+        if (periodic || hit || gTraceNextFrames > 0) {
             NSString *pxInfo = cmf_inspectPixelBuffer(pixelBuffer);
             BOOL dm = (renderer && [renderer respondsToSelector:NSSelectorFromString(@"enableDepthMask")])
                 ? ((BOOL (*)(id, SEL))objc_msgSend)(renderer, NSSelectorFromString(@"enableDepthMask")) : NO;
@@ -652,8 +669,8 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
         id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
         id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
         id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
-        cmf_diag([NSString stringWithFormat:@"DRAW#%d f=%d avN=%@ pov=%@", cur, gFixMode,
-                  avN ? [avN description] : @"nil", pov ? [pov description] : @"nil"]);
+        cmf_diag([NSString stringWithFormat:@"DRAW#%d t=%.3f f=%d pov=%@\n%@", cur, time, gFixMode,
+                  pov ? [pov description] : @"nil", cmf_nodeSummary(avN)]);
     }
 
     if (gFixMode == 1 || gFixMode == 2 || gFixMode == 3) {
