@@ -35,11 +35,39 @@ typedef struct {
 - (CMFSize)imageResolution;
 @end
 
-// 0 = AR (arMode=YES + real ARFrame focalLength)
-// 1 = CM (arMode=NO  + real ARFrame focalLength)
-// 2 = 33 (arMode=NO  + default 33.33mm)
+// 0 = AR28 (arMode=YES, 28mm) - default
+// 1 = AR25 (arMode=YES, 25mm)
+// 2 = AR31 (arMode=YES, 31mm)
+// 3 = CM28 (arMode=NO,  28mm)
+// 4 = CM25 (arMode=NO,  25mm)
 static int gAlignMode = 0;
 static __weak id gLastRenderer = nil;
+
+static BOOL cmf_modeIsAR(int mode) {
+    return (mode <= 2);
+}
+
+static double cmf_modeFocalLength(int mode) {
+    switch (mode) {
+        case 0: return 28.0;
+        case 1: return 25.0;
+        case 2: return 31.0;
+        case 3: return 28.0;
+        case 4: return 25.0;
+        default: return 28.0;
+    }
+}
+
+static NSString *cmf_modeTitle(int mode) {
+    switch (mode) {
+        case 0: return @"AR28";
+        case 1: return @"AR25";
+        case 2: return @"AR31";
+        case 3: return @"CM28";
+        case 4: return @"CM25";
+        default: return @"AR28";
+    }
+}
 
 static os_log_t cmf_log(void) {
     static os_log_t log;
@@ -88,13 +116,11 @@ static void cmf_diag(NSString *msg) {
 }
 
 - (void)handleModTap:(id)sender {
-    gAlignMode = (gAlignMode + 1) % 3;
-    id r = gLastRenderer;
-    cmf_diag([NSString stringWithFormat:@"Switched mode=%d", gAlignMode]);
+    gAlignMode = (gAlignMode + 1) % 5;
+    cmf_diag([NSString stringWithFormat:@"Switched mode=%@ (%d)", cmf_modeTitle(gAlignMode), gAlignMode]);
     dispatch_async(dispatch_get_main_queue(), ^{
         cmf_updatePillsOnMain();
     });
-    (void)r;
 }
 @end
 
@@ -168,12 +194,11 @@ static void cmf_updatePillsOnMain(void) {
 
     id mod = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), 0xC119F4);
     if (!mod) {
-        mod = cmf_makePill(centerX - 3.0, 56.0, 46.0, 18.0, 0xC119F4, @"AR", @selector(handleModTap:));
+        mod = cmf_makePill(centerX - 3.0, 56.0, 50.0, 18.0, 0xC119F4, @"AR28", @selector(handleModTap:));
         if (mod) ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), mod);
     }
     if (mod) {
-        NSString *t = (gAlignMode == 0) ? @"M:AR" : ((gAlignMode == 1) ? @"M:CM" : @"M:33");
-        ((void (*)(id, SEL, id))objc_msgSend)(mod, NSSelectorFromString(@"setText:"), t);
+        ((void (*)(id, SEL, id))objc_msgSend)(mod, NSSelectorFromString(@"setText:"), cmf_modeTitle(gAlignMode));
     }
 }
 
@@ -240,64 +265,31 @@ static void cmf_applyFocalLength(id cam, double val) {
 }
 
 static void cmf_setFocalLength_d(id self, SEL _cmd, double val) {
-    if (gBlockClipsSetFL || gAlignMode == 2 || val < 1.0) return;
+    if (gBlockClipsSetFL || val < 1.0) return;
     if (orig_setFocalLength) ((void (*)(id, SEL, double))orig_setFocalLength)(self, _cmd, val);
 }
 
 static void cmf_setFocalLength_f(id self, SEL _cmd, float val) {
-    if (gBlockClipsSetFL || gAlignMode == 2 || val < 1.0f) return;
+    if (gBlockClipsSetFL || val < 1.0f) return;
     if (orig_setFocalLength) ((void (*)(id, SEL, float))orig_setFocalLength)(self, _cmd, val);
 }
 
 static double (*orig_focalLengthForFrame)(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) = NULL;
 static double cmf_focalLengthForFrame(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) {
-    if (gAlignMode == 2) {
-        return 33.331;
-    }
-
-    double result = 24.0;
+    double result = cmf_modeFocalLength(gAlignMode);
     id r = gLastRenderer ?: ([self respondsToSelector:@selector(renderer)] ? [self renderer] : nil);
     id pov = (r && [r respondsToSelector:@selector(pointOfView)]) ? [r pointOfView] : nil;
     id vfxCam = (pov && [pov respondsToSelector:@selector(camera)]) ? [pov camera] : nil;
 
-    // Recompute focalLength directly from ARFrame.camera.intrinsics and write it with the right ABI (float vs double).
-    if (frame && [frame respondsToSelector:@selector(camera)]) {
-        id arCam = [frame camera];
-        if (arCam && [arCam respondsToSelector:@selector(intrinsics)] && [arCam respondsToSelector:@selector(imageResolution)]) {
-            CMFMat3 intr = [arCam intrinsics];
-            CMFSize res = [arCam imageResolution];
-            double fx = (double)intr.columns[0][0];
-            double fy = (double)intr.columns[1][1];
-            double fpx = (fy > 1.0) ? fy : fx;
-
-            double sensorH = cmf_readNumberProp(vfxCam, "sensorHeight");
-            if (sensorH < 1.0 || sensorH > 100.0) sensorH = 24.0;
-
-            if (fpx > 10.0 && res.width > 10.0 && res.height > 10.0 && size.width > 10.0 && size.height > 10.0) {
-                BOOL wantPortrait = (size.height >= size.width);
-                BOOL resLandscape = (res.width > res.height);
-                double rotW = (wantPortrait && resLandscape) ? res.height : res.width;
-                double rotH = (wantPortrait && resLandscape) ? res.width : res.height;
-                double scaleX = size.width / rotW;
-                double scaleY = size.height / rotH;
-                double fillScale = (scaleX > scaleY) ? scaleX : scaleY;
-                double workingF = fpx * fillScale;
-                double computed = sensorH * (workingF / size.height);
-                if (computed >= 8.0 && computed <= 80.0) {
-                    result = computed;
-                }
-            }
-        }
-    }
-
     if (vfxCam) {
         cmf_applyFocalLength(vfxCam, result);
-        static int logs = 0;
-        if (logs < 4) {
-            logs++;
-            cmf_diag([NSString stringWithFormat:@"APPLIED fl=%.2f->%.2f fov=%.2f mode=%d cam=%@",
-                      result, cmf_readNumberProp(vfxCam, "focalLength"),
-                      cmf_readNumberProp(vfxCam, "fieldOfView"), gAlignMode, [vfxCam description]]);
+        static int lastLoggedMode = -1;
+        if (lastLoggedMode != gAlignMode) {
+            lastLoggedMode = gAlignMode;
+            cmf_diag([NSString stringWithFormat:@"APPLIED %@ fl=%.2f->%.2f fov=%.2f",
+                      cmf_modeTitle(gAlignMode), result,
+                      cmf_readNumberProp(vfxCam, "focalLength"),
+                      cmf_readNumberProp(vfxCam, "fieldOfView")]);
         }
     }
     return result;
@@ -313,7 +305,7 @@ static void cmf_setEnableDepthMask(id self, SEL _cmd, BOOL enable, BOOL flipped)
 static void (*orig_setArMode)(id self, SEL _cmd, BOOL arMode) = NULL;
 static void cmf_setArMode(id self, SEL _cmd, BOOL arMode) {
     if (orig_setArMode) {
-        orig_setArMode(self, _cmd, (gAlignMode == 0));
+        orig_setArMode(self, _cmd, cmf_modeIsAR(gAlignMode));
     }
 }
 
@@ -325,12 +317,7 @@ static BOOL cmf_setupHeadPose(id self, SEL _cmd, id frame, id renderer, NSIntege
         if (lastMode != gAlignMode) {
             lastMode = gAlignMode;
             if ([renderer respondsToSelector:@selector(setArMode:)]) {
-                [renderer setArMode:(gAlignMode == 0)];
-            }
-            if (gAlignMode == 2) {
-                id pov = [renderer respondsToSelector:@selector(pointOfView)] ? [renderer pointOfView] : nil;
-                id cam = (pov && [pov respondsToSelector:@selector(camera)]) ? [pov camera] : nil;
-                cmf_applyFocalLength(cam, 33.331);
+                [renderer setArMode:cmf_modeIsAR(gAlignMode)];
             }
         }
     }
@@ -375,7 +362,7 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
             [renderer _implementCEKWorkaroundIfNeeded];
         }
         if ([renderer respondsToSelector:@selector(setArMode:)]) {
-            [renderer setArMode:(gAlignMode == 0)];
+            [renderer setArMode:cmf_modeIsAR(gAlignMode)];
         }
         if ([renderer respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
             [renderer setEnableDepthMask:NO withFlippedDepth:NO];
