@@ -7,6 +7,15 @@ typedef struct {
     double x, y, width, height;
 } CMFRect;
 
+typedef struct {
+    double width, height;
+} CMFSize;
+
+typedef float __attribute__((ext_vector_type(3))) CMFSimd3;
+typedef struct {
+    CMFSimd3 columns[3];
+} CMFMat3;
+
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
@@ -19,7 +28,18 @@ typedef struct {
 - (void)setEnableDepthMask:(BOOL)enable withFlippedDepth:(BOOL)flipped;
 - (void)setArMode:(BOOL)arMode;
 - (void)_implementCEKWorkaroundIfNeeded;
+- (id)camera;
+- (id)pointOfView;
+- (id)renderer;
+- (CMFMat3)intrinsics;
+- (CMFSize)imageResolution;
 @end
+
+// 0 = AR (arMode=YES + real ARFrame focalLength)
+// 1 = CM (arMode=NO  + real ARFrame focalLength)
+// 2 = 33 (arMode=NO  + default 33.33mm)
+static int gAlignMode = 0;
+static __weak id gLastRenderer = nil;
 
 static os_log_t cmf_log(void) {
     static os_log_t log;
@@ -37,6 +57,8 @@ static NSMutableArray<NSString *> *cmf_allLines(void) {
     return lines;
 }
 
+static void cmf_updatePillsOnMain(void);
+
 static void cmf_diag(NSString *msg) {
     if (!msg) return;
     os_log_info(cmf_log(), "%{public}@", msg);
@@ -48,11 +70,12 @@ static void cmf_diag(NSString *msg) {
 }
 
 @interface CMFDbgPill : NSObject
-- (void)handleTap:(id)sender;
+- (void)handleDbgTap:(id)sender;
+- (void)handleModTap:(id)sender;
 @end
 
 @implementation CMFDbgPill
-- (void)handleTap:(id)sender {
+- (void)handleDbgTap:(id)sender {
     NSString *full = nil;
     @synchronized (cmf_allLines()) {
         full = [cmf_allLines() componentsJoinedByString:@"\n"];
@@ -63,6 +86,16 @@ static void cmf_diag(NSString *msg) {
         if (pb) ((void (*)(id, SEL, id))objc_msgSend)(pb, NSSelectorFromString(@"setString:"), full);
     }
 }
+
+- (void)handleModTap:(id)sender {
+    gAlignMode = (gAlignMode + 1) % 3;
+    id r = gLastRenderer;
+    cmf_diag([NSString stringWithFormat:@"Switched mode=%d", gAlignMode]);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cmf_updatePillsOnMain();
+    });
+    (void)r;
+}
 @end
 
 static CMFDbgPill *cmf_pillTarget(void) {
@@ -72,14 +105,9 @@ static CMFDbgPill *cmf_pillTarget(void) {
     return t;
 }
 
-static void cmf_installDbgPill(void) {
+static id cmf_findKeyWindow(void) {
     Class uiAppCls = NSClassFromString(@"UIApplication");
-    Class labelCls = NSClassFromString(@"UILabel");
-    Class colorCls = NSClassFromString(@"UIColor");
-    Class fontCls = NSClassFromString(@"UIFont");
-    Class tapCls = NSClassFromString(@"UITapGestureRecognizer");
-    if (!uiAppCls || !labelCls || !colorCls || !fontCls) return;
-
+    if (!uiAppCls) return nil;
     id app = ((id (*)(id, SEL))objc_msgSend)(uiAppCls, NSSelectorFromString(@"sharedApplication"));
     id win = nil;
     if ([app respondsToSelector:NSSelectorFromString(@"connectedScenes")]) {
@@ -88,22 +116,29 @@ static void cmf_installDbgPill(void) {
             for (id w in ((id (*)(id, SEL))objc_msgSend)(s, NSSelectorFromString(@"windows"))) {
                 if ([w respondsToSelector:NSSelectorFromString(@"isKeyWindow")] &&
                     ((BOOL (*)(id, SEL))objc_msgSend)(w, NSSelectorFromString(@"isKeyWindow"))) {
-                    win = w; break;
+                    return w;
                 }
                 if (!win) win = w;
             }
-            if (win) break;
         }
     }
-    if (!win || ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), 0xC119F1)) return;
+    return win;
+}
 
-    CMFRect f = { 8.0, 56.0, 38.0, 18.0 };
+static id cmf_makePill(double x, double y, double w, double h, NSInteger tag, NSString *title, SEL action) {
+    Class labelCls = NSClassFromString(@"UILabel");
+    Class colorCls = NSClassFromString(@"UIColor");
+    Class fontCls = NSClassFromString(@"UIFont");
+    Class tapCls = NSClassFromString(@"UITapGestureRecognizer");
+    if (!labelCls || !colorCls || !fontCls) return nil;
+
+    CMFRect f = { x, y, w, h };
     id lbl = [labelCls new];
     ((void (*)(id, SEL, CMFRect))objc_msgSend)(lbl, NSSelectorFromString(@"setFrame:"), f);
-    ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, NSSelectorFromString(@"setTag:"), 0xC119F1);
+    ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, NSSelectorFromString(@"setTag:"), tag);
     ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, NSSelectorFromString(@"setTextAlignment:"), 1);
     ((void (*)(id, SEL, BOOL))objc_msgSend)(lbl, NSSelectorFromString(@"setUserInteractionEnabled:"), YES);
-    ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setText:"), @"DBG");
+    ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setText:"), title);
     ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setBackgroundColor:"),
         ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.0, 0.45));
     ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setTextColor:"),
@@ -112,10 +147,34 @@ static void cmf_installDbgPill(void) {
         ((id (*)(id, SEL, double))objc_msgSend)(fontCls, NSSelectorFromString(@"systemFontOfSize:"), 9.0));
     if (tapCls) {
         id tap = [tapCls new];
-        ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap, NSSelectorFromString(@"addTarget:action:"), cmf_pillTarget(), @selector(handleTap:));
+        ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap, NSSelectorFromString(@"addTarget:action:"), cmf_pillTarget(), action);
         ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"addGestureRecognizer:"), tap);
     }
-    ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), lbl);
+    return lbl;
+}
+
+static void cmf_updatePillsOnMain(void) {
+    id win = cmf_findKeyWindow();
+    if (!win) return;
+
+    CMFRect winBounds = ((CMFRect (*)(id, SEL))objc_msgSend)(win, NSSelectorFromString(@"bounds"));
+    double centerX = (winBounds.width > 120.0) ? (winBounds.width * 0.5) : 180.0;
+
+    id dbg = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), 0xC119F1);
+    if (!dbg) {
+        dbg = cmf_makePill(centerX - 43.0, 56.0, 36.0, 18.0, 0xC119F1, @"DBG", @selector(handleDbgTap:));
+        if (dbg) ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), dbg);
+    }
+
+    id mod = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), 0xC119F4);
+    if (!mod) {
+        mod = cmf_makePill(centerX - 3.0, 56.0, 46.0, 18.0, 0xC119F4, @"AR", @selector(handleModTap:));
+        if (mod) ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), mod);
+    }
+    if (mod) {
+        NSString *t = (gAlignMode == 0) ? @"M:AR" : ((gAlignMode == 1) ? @"M:CM" : @"M:33");
+        ((void (*)(id, SEL, id))objc_msgSend)(mod, NSSelectorFromString(@"setText:"), t);
+    }
 }
 
 static NSURL *cmf_localStoreURL(void) {
@@ -156,25 +215,90 @@ static NSURL *cmf_storeLocationInstance(id self, SEL _cmd) {
     return cmf_localStoreURL();
 }
 
-#pragma mark - iOS 27 VFX / VFXCamera fixes
+#pragma mark - iOS 27 VFX / VFXCamera alignment & scale fixes
+
+static double cmf_readNumberProp(id obj, const char *selName) {
+    if (!obj) return 0.0;
+    SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+    Method m = class_getInstanceMethod([obj class], sel);
+    if (!m) return 0.0;
+    const char *enc = method_getTypeEncoding(m);
+    if (enc && enc[0] == 'f') {
+        return (double)((float (*)(id, SEL))objc_msgSend)(obj, sel);
+    }
+    return ((double (*)(id, SEL))objc_msgSend)(obj, sel);
+}
 
 static IMP orig_setFocalLength = NULL;
+static BOOL gSetFLFloat = NO;
 
-// On iOS 27, VFXCamera.sensorHeight returns float while Clips reads double (~0.0),
-// causing Clips to pass focalLength=0.0 (fov=179.99 deg) and shrink the avatar to nothing.
-// Ignore invalid focal lengths (< 1.0) so VFXCamera keeps its working default (33.33mm / 39.6 deg).
+static void cmf_applyFocalLength(id cam, double val) {
+    if (!cam || !orig_setFocalLength || val < 1.0) return;
+    if (gSetFLFloat) ((void (*)(id, SEL, float))orig_setFocalLength)(cam, NSSelectorFromString(@"setFocalLength:"), (float)val);
+    else ((void (*)(id, SEL, double))orig_setFocalLength)(cam, NSSelectorFromString(@"setFocalLength:"), val);
+}
+
 static void cmf_setFocalLength_d(id self, SEL _cmd, double val) {
-    if (val < 1.0) return;
-    if (orig_setFocalLength) {
-        ((void (*)(id, SEL, double))orig_setFocalLength)(self, _cmd, val);
-    }
+    if (gAlignMode == 2 || val < 1.0) return;
+    if (orig_setFocalLength) ((void (*)(id, SEL, double))orig_setFocalLength)(self, _cmd, val);
 }
 
 static void cmf_setFocalLength_f(id self, SEL _cmd, float val) {
-    if (val < 1.0f) return;
-    if (orig_setFocalLength) {
-        ((void (*)(id, SEL, float))orig_setFocalLength)(self, _cmd, val);
+    if (gAlignMode == 2 || val < 1.0f) return;
+    if (orig_setFocalLength) ((void (*)(id, SEL, float))orig_setFocalLength)(self, _cmd, val);
+}
+
+static double (*orig_focalLengthForFrame)(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) = NULL;
+static double cmf_focalLengthForFrame(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) {
+    double fl = orig_focalLengthForFrame ? orig_focalLengthForFrame(self, _cmd, frame, size, ifOri) : 0.0;
+    if (gAlignMode == 2) {
+        return 33.331;
     }
+    if (fl >= 5.0 && fl <= 100.0) {
+        return fl;
+    }
+
+    // Recompute focalLength directly from ARFrame.camera.intrinsics using VFXCamera.sensorHeight
+    // (because Clips reads VFXCamera.sensorHeight as double while iOS 27 returns float -> ~0.0).
+    if (frame && [frame respondsToSelector:@selector(camera)]) {
+        id arCam = [frame camera];
+        if (arCam && [arCam respondsToSelector:@selector(intrinsics)] && [arCam respondsToSelector:@selector(imageResolution)]) {
+            CMFMat3 intr = [arCam intrinsics];
+            CMFSize res = [arCam imageResolution];
+            double fx = (double)intr.columns[0][0];
+            double fy = (double)intr.columns[1][1];
+            double fpx = (fy > 1.0) ? fy : fx;
+
+            id r = [self respondsToSelector:@selector(renderer)] ? [self renderer] : gLastRenderer;
+            id pov = (r && [r respondsToSelector:@selector(pointOfView)]) ? [r pointOfView] : nil;
+            id vfxCam = (pov && [pov respondsToSelector:@selector(camera)]) ? [pov camera] : nil;
+            double sensorH = cmf_readNumberProp(vfxCam, "sensorHeight");
+            if (sensorH < 1.0 || sensorH > 100.0) sensorH = 24.0;
+
+            if (fpx > 10.0 && res.width > 10.0 && res.height > 10.0 && size.width > 10.0 && size.height > 10.0) {
+                BOOL wantPortrait = (size.height >= size.width);
+                BOOL resLandscape = (res.width > res.height);
+                double rotW = (wantPortrait && resLandscape) ? res.height : res.width;
+                double rotH = (wantPortrait && resLandscape) ? res.width : res.height;
+                double scaleX = size.width / rotW;
+                double scaleY = size.height / rotH;
+                double fillScale = (scaleX > scaleY) ? scaleX : scaleY;
+                double workingF = fpx * fillScale;
+                double computed = sensorH * (workingF / size.height);
+
+                static int logs = 0;
+                if (logs < 4) {
+                    logs++;
+                    cmf_diag([NSString stringWithFormat:@"FL fx=%.1f fy=%.1f res=(%.0f,%.0f) sz=(%.0f,%.0f) sh=%.1f -> %.2fmm",
+                              fx, fy, res.width, res.height, size.width, size.height, sensorH, computed]);
+                }
+                if (computed >= 8.0 && computed <= 80.0) {
+                    return computed;
+                }
+            }
+        }
+    }
+    return 24.0;
 }
 
 static void (*orig_setEnableDepthMask)(id self, SEL _cmd, BOOL enable, BOOL flipped) = NULL;
@@ -187,15 +311,34 @@ static void cmf_setEnableDepthMask(id self, SEL _cmd, BOOL enable, BOOL flipped)
 static void (*orig_setArMode)(id self, SEL _cmd, BOOL arMode) = NULL;
 static void cmf_setArMode(id self, SEL _cmd, BOOL arMode) {
     if (orig_setArMode) {
-        orig_setArMode(self, _cmd, NO);
+        orig_setArMode(self, _cmd, (gAlignMode == 0));
     }
+}
+
+static BOOL (*orig_setupHeadPose)(id self, SEL _cmd, id frame, id renderer, NSInteger capOri, NSInteger ifOri, BOOL isInit) = NULL;
+static BOOL cmf_setupHeadPose(id self, SEL _cmd, id frame, id renderer, NSInteger capOri, NSInteger ifOri, BOOL isInit) {
+    if (renderer) {
+        gLastRenderer = renderer;
+        static int lastMode = -1;
+        if (lastMode != gAlignMode) {
+            lastMode = gAlignMode;
+            if ([renderer respondsToSelector:@selector(setArMode:)]) {
+                [renderer setArMode:(gAlignMode == 0)];
+            }
+            if (gAlignMode == 2) {
+                id pov = [renderer respondsToSelector:@selector(pointOfView)] ? [renderer pointOfView] : nil;
+                id cam = (pov && [pov respondsToSelector:@selector(camera)]) ? [pov camera] : nil;
+                cmf_applyFocalLength(cam, 33.331);
+            }
+        }
+    }
+    return orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
 }
 
 static id (*orig_createNewRendererForPuppet)(id self, SEL _cmd, id puppet) = NULL;
 static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     id renderer = orig_createNewRendererForPuppet ? orig_createNewRendererForPuppet(self, _cmd, puppet) : nil;
 
-    // Fallback to +[AVTAnimoji animojiNamed:] if the avatar didn't load via dataRepresentation.
     SEL getAvatarSel = NSSelectorFromString(@"avatar");
     id avatar = (renderer && [renderer respondsToSelector:getAvatarSel]) ? [renderer avatar] : nil;
     if (!avatar && puppet && [puppet respondsToSelector:NSSelectorFromString(@"effectID")]) {
@@ -222,11 +365,12 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     }
 
     if (renderer) {
+        gLastRenderer = renderer;
         if ([renderer respondsToSelector:@selector(_implementCEKWorkaroundIfNeeded)]) {
             [renderer _implementCEKWorkaroundIfNeeded];
         }
         if ([renderer respondsToSelector:@selector(setArMode:)]) {
-            [renderer setArMode:NO];
+            [renderer setArMode:(gAlignMode == 0)];
         }
         if ([renderer respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
             [renderer setEnableDepthMask:NO withFlippedDepth:NO];
@@ -286,21 +430,30 @@ static void ClipsMemojiFixInit(void) {
                               "createNewRendererForPuppet:",
                               (IMP)cmf_createNewRendererForPuppet,
                               (IMP *)&orig_createNewRendererForPuppet);
+    cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer",
+                              "setupHeadPoseAndBlendShapesForFrame:forRenderer:captureOrientation:interfaceOrientation:isInitialSetup:",
+                              (IMP)cmf_setupHeadPose,
+                              (IMP *)&orig_setupHeadPose);
+    cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer",
+                              "JFX_focalLengthForFrame:workingSize:interfaceOrientation:",
+                              (IMP)cmf_focalLengthForFrame,
+                              (IMP *)&orig_focalLengthForFrame);
 
     Class vfxCamCls = NSClassFromString(@"VFXCamera");
     if (vfxCamCls) {
         Method mfl = class_getInstanceMethod(vfxCamCls, NSSelectorFromString(@"setFocalLength:"));
         const char *enc = mfl ? method_getTypeEncoding(mfl) : "";
         if (enc && strchr(enc, 'f') && !strchr(enc, 'd')) {
+            gSetFLFloat = YES;
             cmf_replaceInstanceMethod("VFXCamera", "setFocalLength:", (IMP)cmf_setFocalLength_f, &orig_setFocalLength);
         } else {
+            gSetFLFloat = NO;
             cmf_replaceInstanceMethod("VFXCamera", "setFocalLength:", (IMP)cmf_setFocalLength_d, &orig_setFocalLength);
         }
     }
 
-    os_log_info(cmf_log(), "ClipsMemojiFix initialized");
-    cmf_diag(@"CMF initialized (clean+dbg)");
+    cmf_diag(@"CMF initialized (AR+IntrinsicsFL)");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        cmf_installDbgPill();
+        cmf_updatePillsOnMain();
     });
 }
