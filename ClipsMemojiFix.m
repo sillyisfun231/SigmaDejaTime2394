@@ -32,6 +32,11 @@ typedef struct {
 static BOOL gUseARMode = YES;
 static double gFocalLength = 21.0;
 static BOOL gDropdownOpen = NO;
+static BOOL gDebugModalOpen = NO;
+static NSInteger gDebugPage = 0; // 0 = root menu, 1 = Memoji
+static BOOL gModalNeedsRebuild = YES;
+static BOOL gCopiedFlash = NO;
+static BOOL gResetFlash = NO;
 static __weak id gLastRenderer = nil;
 static NSString *gCurrentEffectID = nil;
 
@@ -136,12 +141,6 @@ static void cmf_loadPresetForEffect(NSString *effectID) {
 }
 
 #pragma mark - Centered Debug Pill & Modal Menu UI
-
-static BOOL gDebugModalOpen = NO;
-static NSInteger gDebugPage = 0; // 0 = root menu, 1 = Memoji
-static BOOL gModalNeedsRebuild = YES;
-static BOOL gCopiedFlash = NO;
-static BOOL gResetFlash = NO;
 
 static const double kDropdownValues[14] = {
     16.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
