@@ -4,8 +4,6 @@
 #import <objc/runtime.h>
 #import <os/log.h>
 
-// Pure renegedae
-// Pure C rect matching ARM64 CGRect ABI (4 doubles) so we only need -framework Foundation
 typedef struct {
     double x;
     double y;
@@ -25,7 +23,6 @@ typedef struct {
     double height;
 } CMFSize;
 
-// Safe dynamic declarations for Apple private frameworks
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
@@ -33,10 +30,12 @@ typedef struct {
 + (NSArray *)animojiNames;
 + (id)renderer;
 + (void)flush;
++ (id)texture2DDescriptorWithPixelFormat:(NSUInteger)fmt width:(NSUInteger)w height:(NSUInteger)h mipmapped:(BOOL)mip;
 - (NSString *)effectID;
 - (NSData *)dataRepresentation;
 - (id)avatar;
 - (void)setAvatar:(id)avatar;
+- (void)avatarDidChange;
 - (void)setFaceTracker:(id)faceTracker;
 - (void)setEnableDepthMask:(BOOL)enable withFlippedDepth:(BOOL)flipped;
 - (id)scene;
@@ -49,25 +48,37 @@ typedef struct {
 - (BOOL)isHidden;
 - (BOOL)hasRenderableObjects;
 - (BOOL)arMode;
+- (void)setArMode:(BOOL)arMode;
 - (BOOL)isWarmingUp;
 - (NSUInteger)renderMode;
 - (NSUInteger)avt_antialiasingMode;
 - (void)setAvt_antialiasingMode:(NSUInteger)mode;
 - (void)updateAtTime:(double)time;
-- (id)snapshotWithSize:(CMFSize)size;
+- (id)snapshotImageWithSize:(CMFSize)size;
 - (void)renderWithViewport:(CMFRect)viewport commandBuffer:(id)cmdBuf passDescriptor:(id)passDesc;
 - (void)_cek_renderAtTime:(double)time enableAntialiasing:(BOOL)aa viewport:(CMFRect)viewport commandBuffer:(id)cmdBuf passDescriptor:(id)passDesc;
 - (void)_implementCEKWorkaroundIfNeeded;
+- (id)device;
+- (id)newTextureWithDescriptor:(id)desc;
+- (void)setStorageMode:(NSUInteger)mode;
+- (void)setUsage:(NSUInteger)usage;
 - (id)depthAttachment;
 - (id)texture;
+- (void)setTexture:(id)tex;
+- (void)setLoadAction:(NSUInteger)action;
+- (void)setStoreAction:(NSUInteger)action;
+- (void)setClearDepth:(double)d;
 - (NSUInteger)status;
 - (NSError *)error;
 - (void)addCompletedHandler:(void (^)(id))block;
 @end
 
 static BOOL gDisableDepthMask = NO;
-static int gRenderTryMode = 0; // 0=orig, 1=VFX+renderWithViewport, 2=VFX+AA0+orig, 3=VFX+_cek
+static int gFixMode = 0; // 0=base, 1=CEK+arMode=NO, 2=animojiNamed+avatarDidChange, 3=depthAttachment
+static BOOL gWantSnap = YES;
 static __weak id gLastRenderer = nil;
+static NSString *gLastEffectID = nil;
+static id gPreviewImage = nil;
 
 static os_log_t cmf_log(void) {
     static os_log_t log;
@@ -138,7 +149,7 @@ static void cmf_diag(NSString *msg);
 
 @interface CMFBannerTapTarget : NSObject
 - (void)handleCopyTap:(id)sender;
-- (void)handleDepthTap:(id)sender;
+- (void)handleFixTap:(id)sender;
 @end
 
 @implementation CMFBannerTapTarget
@@ -168,16 +179,36 @@ static void cmf_diag(NSString *msg);
     });
 }
 
-- (void)handleDepthTap:(id)sender {
-    gRenderTryMode = (gRenderTryMode + 1) % 4;
-    if (gRenderTryMode == 0) {
+- (void)handleFixTap:(id)sender {
+    gFixMode = (gFixMode + 1) % 4;
+    gWantSnap = YES;
+    id r = gLastRenderer;
+    if (gFixMode == 1 && r) {
+        if ([r respondsToSelector:@selector(_implementCEKWorkaroundIfNeeded)]) {
+            [r _implementCEKWorkaroundIfNeeded];
+        }
+        if ([r respondsToSelector:@selector(setArMode:)]) {
+            [r setArMode:NO];
+        }
+    } else if (gFixMode == 2 && r && gLastEffectID.length > 0) {
+        Class animojiCls = NSClassFromString(@"AVTAnimoji");
+        if (animojiCls && [animojiCls respondsToSelector:@selector(animojiNamed:)]) {
+            id av = [animojiCls animojiNamed:gLastEffectID];
+            if (av && [r respondsToSelector:@selector(setAvatar:)]) {
+                [r setAvatar:av];
+                if ([r respondsToSelector:@selector(avatarDidChange)]) {
+                    [r avatarDidChange];
+                }
+            }
+        }
+    } else if (gFixMode == 0 && r) {
         gDisableDepthMask = !gDisableDepthMask;
-        id r = gLastRenderer;
-        if (r && [r respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
+        if ([r respondsToSelector:@selector(setArMode:)]) [r setArMode:YES];
+        if ([r respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
             [r setEnableDepthMask:!gDisableDepthMask withFlippedDepth:!gDisableDepthMask];
         }
     }
-    cmf_diag([NSString stringWithFormat:@"MODE Try=%d dm=%@", gRenderTryMode, gDisableDepthMask ? @"OFF" : @"ON"]);
+    cmf_diag([NSString stringWithFormat:@"FIX=%d dm=%@", gFixMode, gDisableDepthMask ? @"OFF" : @"ON"]);
 }
 @end
 
@@ -196,11 +227,14 @@ static void cmf_updateBannerOnMain(void) {
 
     const NSInteger kTag = 0xC119F1;
     const NSInteger kBtnTag = 0xC119F2;
+    const NSInteger kImgTag = 0xC119F3;
     id label = ((id (*)(id, SEL, NSInteger))objc_msgSend)(window, NSSelectorFromString(@"viewWithTag:"), kTag);
     id btn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(window, NSSelectorFromString(@"viewWithTag:"), kBtnTag);
+    id imgView = ((id (*)(id, SEL, NSInteger))objc_msgSend)(window, NSSelectorFromString(@"viewWithTag:"), kImgTag);
 
     if (!label) {
         Class labelCls = NSClassFromString(@"UILabel");
+        Class imgViewCls = NSClassFromString(@"UIImageView");
         Class colorCls = NSClassFromString(@"UIColor");
         Class fontCls = NSClassFromString(@"UIFont");
         Class tapCls = NSClassFromString(@"UITapGestureRecognizer");
@@ -244,12 +278,11 @@ static void cmf_updateBannerOnMain(void) {
         }
         ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"addSubview:"), label);
 
-        // Right-side Depth toggle label
         btn = [labelCls new];
         ((void (*)(id, SEL, CMFRect))objc_msgSend)(btn, NSSelectorFromString(@"setFrame:"), btnFrame);
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(btn, NSSelectorFromString(@"setTag:"), kBtnTag);
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(btn, NSSelectorFromString(@"setNumberOfLines:"), 2);
-        ((void (*)(id, SEL, NSInteger))objc_msgSend)(btn, NSSelectorFromString(@"setTextAlignment:"), 1); // NSTextAlignmentCenter
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(btn, NSSelectorFromString(@"setTextAlignment:"), 1);
         ((void (*)(id, SEL, BOOL))objc_msgSend)(btn, NSSelectorFromString(@"setUserInteractionEnabled:"), YES);
         id btnBg = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.15, 0.35, 0.75, 0.85);
         ((void (*)(id, SEL, id))objc_msgSend)(btn, NSSelectorFromString(@"setBackgroundColor:"), btnBg);
@@ -264,10 +297,22 @@ static void cmf_updateBannerOnMain(void) {
         }
         if (tapCls) {
             id tap2 = [tapCls new];
-            ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap2, NSSelectorFromString(@"addTarget:action:"), cmf_tapTarget(), @selector(handleDepthTap:));
+            ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap2, NSSelectorFromString(@"addTarget:action:"), cmf_tapTarget(), @selector(handleFixTap:));
             ((void (*)(id, SEL, id))objc_msgSend)(btn, NSSelectorFromString(@"addGestureRecognizer:"), tap2);
         }
         ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"addSubview:"), btn);
+
+        if (imgViewCls) {
+            CMFRect imgFrame = { 8.0, 134.0, 90.0, 120.0 };
+            imgView = [imgViewCls new];
+            ((void (*)(id, SEL, CMFRect))objc_msgSend)(imgView, NSSelectorFromString(@"setFrame:"), imgFrame);
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(imgView, NSSelectorFromString(@"setTag:"), kImgTag);
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(imgView, NSSelectorFromString(@"setContentMode:"), 1);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(imgView, NSSelectorFromString(@"setUserInteractionEnabled:"), NO);
+            id imgBg = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.0, 0.35);
+            ((void (*)(id, SEL, id))objc_msgSend)(imgView, NSSelectorFromString(@"setBackgroundColor:"), imgBg);
+            ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"addSubview:"), imgView);
+        }
     }
 
     NSString *text = nil;
@@ -278,9 +323,13 @@ static void cmf_updateBannerOnMain(void) {
     ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"bringSubviewToFront:"), label);
 
     if (btn) {
-        NSString *btnText = [NSString stringWithFormat:@"Try:%d\nDM:%@", gRenderTryMode, gDisableDepthMask ? @"OFF" : @"ON"];
+        NSString *btnText = [NSString stringWithFormat:@"Fix:%d\nDM:%@", gFixMode, gDisableDepthMask ? @"OFF" : @"ON"];
         ((void (*)(id, SEL, id))objc_msgSend)(btn, NSSelectorFromString(@"setText:"), btnText);
         ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"bringSubviewToFront:"), btn);
+    }
+    if (imgView && gPreviewImage) {
+        ((void (*)(id, SEL, id))objc_msgSend)(imgView, NSSelectorFromString(@"setImage:"), gPreviewImage);
+        ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"bringSubviewToFront:"), imgView);
     }
 }
 
@@ -333,7 +382,6 @@ static NSURL *cmf_localStoreURL(void) {
     return [NSURL fileURLWithPath:dir];
 }
 
-// Inspect CVPixelBuffer via dlsym so we don't need -framework CoreVideo
 static NSString *cmf_inspectPixelBuffer(void *pb) {
     if (!pb) return @"buf=NULL";
 
@@ -357,9 +405,7 @@ static NSString *cmf_inspectPixelBuffer(void *pb) {
         pBase = (FnBase)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddress");
     });
 
-    if (!pGetW || !pGetH || !pGetBPR || !pLock || !pUnlock || !pBase) {
-        return @"cvSymMissing";
-    }
+    if (!pGetW || !pGetH || !pGetBPR || !pLock || !pUnlock || !pBase) return @"cvSymMissing";
 
     size_t w = pGetW(pb);
     size_t h = pGetH(pb);
@@ -369,7 +415,7 @@ static NSString *cmf_inspectPixelBuffer(void *pb) {
     int nonZero = 0;
     int alphaNonZero = 0;
     int samples = 0;
-    if (pLock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) == 0) {
+    if (pLock(pb, 1) == 0) {
         const uint8_t *base = (const uint8_t *)pBase(pb);
         if (base && w > 0 && h > 0 && bpr >= w * 4) {
             size_t stepY = (h > 40) ? (h / 40) : 1;
@@ -387,7 +433,7 @@ static NSString *cmf_inspectPixelBuffer(void *pb) {
         pUnlock(pb, 1);
     }
 
-    return [NSString stringWithFormat:@"%zux%zu fmt=0x%X nz=%d/%d a=%d", w, h, fmt, nonZero, samples, alphaNonZero];
+    return [NSString stringWithFormat:@"%zux%zu nz=%d/%d a=%d", w, h, nonZero, samples, alphaNonZero];
 }
 
 #pragma mark - Replacement implementations
@@ -431,63 +477,20 @@ static void cmf_setEnableDepthMask(id self, SEL _cmd, BOOL enable, BOOL flipped)
     }
 }
 
-static id cmf_loadBuiltinAnimoji(NSString *effectID) {
-    if (effectID.length == 0) return nil;
-    Class animojiCls = NSClassFromString(@"AVTAnimoji");
-    SEL animojiNamedSel = NSSelectorFromString(@"animojiNamed:");
-    if (!animojiCls || ![animojiCls respondsToSelector:animojiNamedSel]) return nil;
-
-    id animoji = [animojiCls animojiNamed:effectID];
-    if (!animoji) animoji = [animojiCls animojiNamed:effectID.lowercaseString];
-    if (!animoji && [effectID containsString:@"."]) {
-        NSString *tail = effectID.pathExtension;
-        if (tail.length > 0) animoji = [animojiCls animojiNamed:tail.lowercaseString];
-    }
-    return animoji;
-}
-
 static id (*orig_createNewRendererForPuppet)(id self, SEL _cmd, id puppet) = NULL;
 
 static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     NSString *effectID = (puppet && [puppet respondsToSelector:NSSelectorFromString(@"effectID")])
         ? [puppet effectID] : nil;
-    NSUInteger dataLen = (puppet && [puppet respondsToSelector:NSSelectorFromString(@"dataRepresentation")])
-        ? [[puppet dataRepresentation] length] : 0;
+    if (effectID) gLastEffectID = [effectID copy];
+    gWantSnap = YES;
 
     id origRenderer = orig_createNewRendererForPuppet ? orig_createNewRendererForPuppet(self, _cmd, puppet) : nil;
     if (origRenderer) gLastRenderer = origRenderer;
 
     SEL getAvatarSel = NSSelectorFromString(@"avatar");
     id origAvatar = (origRenderer && [origRenderer respondsToSelector:getAvatarSel]) ? [origRenderer avatar] : nil;
-    if (origAvatar) {
-        cmf_diag([NSString stringWithFormat:@"create id=%@ data=%lu origAv=%@", effectID, (unsigned long)dataLen, NSStringFromClass([origAvatar class])]);
-        return origRenderer;
-    }
-
-    id animoji = cmf_loadBuiltinAnimoji(effectID);
-    if (!animoji) {
-        cmf_diag([NSString stringWithFormat:@"create id=%@ data=%lu origAv=nil animoji=NIL", effectID, (unsigned long)dataLen]);
-        return origRenderer;
-    }
-
-    Class rendererCls = NSClassFromString(@"AVTRenderer");
-    Class trackerCls = NSClassFromString(@"AVTFaceTracker");
-    SEL rendererSel = NSSelectorFromString(@"renderer");
-    SEL setAvatarSel = NSSelectorFromString(@"setAvatar:");
-    SEL setTrackerSel = NSSelectorFromString(@"setFaceTracker:");
-    SEL setDepthSel = NSSelectorFromString(@"setEnableDepthMask:withFlippedDepth:");
-
-    if (rendererCls && [rendererCls respondsToSelector:rendererSel]) {
-        id freshRenderer = [rendererCls renderer];
-        if (freshRenderer) {
-            gLastRenderer = freshRenderer;
-            if ([freshRenderer respondsToSelector:setAvatarSel]) [freshRenderer setAvatar:animoji];
-            if (trackerCls && [freshRenderer respondsToSelector:setTrackerSel]) [freshRenderer setFaceTracker:[[trackerCls alloc] init]];
-            if ([freshRenderer respondsToSelector:setDepthSel]) [freshRenderer setEnableDepthMask:!gDisableDepthMask withFlippedDepth:!gDisableDepthMask];
-            cmf_diag([NSString stringWithFormat:@"NEW id=%@ av=%@", effectID, NSStringFromClass([animoji class])]);
-            return freshRenderer;
-        }
-    }
+    cmf_diag([NSString stringWithFormat:@"create id=%@ origAv=%@", effectID, origAvatar ? NSStringFromClass([origAvatar class]) : @"nil"]);
     return origRenderer;
 }
 
@@ -516,33 +519,37 @@ static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id fr
     void (^origBlock)(void *) = (void (^)(void *))completion;
     void (^wrapped)(void *) = ^(void *pixelBuffer) {
         NSString *pxInfo = cmf_inspectPixelBuffer(pixelBuffer);
-        BOOL dm = NO;
-        if (renderer && [renderer respondsToSelector:NSSelectorFromString(@"enableDepthMask")]) {
-            dm = ((BOOL (*)(id, SEL))objc_msgSend)(renderer, NSSelectorFromString(@"enableDepthMask"));
-        }
-        cmf_diag([NSString stringWithFormat:@"rnd#%d dm=%d %@", curCount, dm ? 1 : 0, pxInfo]);
+        BOOL dm = (renderer && [renderer respondsToSelector:NSSelectorFromString(@"enableDepthMask")])
+            ? ((BOOL (*)(id, SEL))objc_msgSend)(renderer, NSSelectorFromString(@"enableDepthMask")) : NO;
+        BOOL hr = (renderer && [renderer respondsToSelector:@selector(hasRenderableObjects)])
+            ? [renderer hasRenderableObjects] : NO;
+        BOOL ar = (renderer && [renderer respondsToSelector:@selector(arMode)])
+            ? [renderer arMode] : NO;
+        cmf_diag([NSString stringWithFormat:@"rnd#%d f=%d dm=%d hr=%d ar=%d %@", curCount, gFixMode, dm ? 1 : 0, hr ? 1 : 0, ar ? 1 : 0, pxInfo]);
         if (origBlock) origBlock(pixelBuffer);
     };
     orig_renderAnimoji(self, _cmd, renderer, pts, frame, depthData, wrapped);
 }
 
-static double cmf_readOpacity(id node) {
-    if (!node) return -1.0;
-    SEL sel = NSSelectorFromString(@"opacity");
-    Method m = class_getInstanceMethod([node class], sel);
-    if (!m) return -1.0;
-    const char *enc = method_getTypeEncoding(m);
-    if (enc && enc[0] == 'f') {
-        return (double)((float (*)(id, SEL))objc_msgSend)(node, sel);
-    }
-    return ((double (*)(id, SEL))objc_msgSend)(node, sel);
-}
+static id cmf_depthTextureForDevice(id device, NSUInteger w, NSUInteger h) {
+    static id cachedTex = nil;
+    static NSUInteger cachedW = 0, cachedH = 0;
+    if (cachedTex && cachedW == w && cachedH == h) return cachedTex;
+    if (!device || w == 0 || h == 0) return nil;
 
-static NSString *cmf_enc(Class cls, const char *selName) {
-    Method m = class_getInstanceMethod(cls, NSSelectorFromString([NSString stringWithUTF8String:selName]));
-    if (!m) return @"missing";
-    const char *e = method_getTypeEncoding(m);
-    return e ? [NSString stringWithUTF8String:e] : @"?";
+    Class descCls = NSClassFromString(@"MTLTextureDescriptor");
+    if (!descCls || ![descCls respondsToSelector:@selector(texture2DDescriptorWithPixelFormat:width:height:mipmapped:)]) return nil;
+    id desc = [descCls texture2DDescriptorWithPixelFormat:252 width:w height:h mipmapped:NO]; // MTLPixelFormatDepth32Float
+    if (!desc) return nil;
+    [desc setStorageMode:2]; // MTLStorageModePrivate
+    [desc setUsage:4];       // MTLTextureUsageRenderTarget
+    id tex = [device newTextureWithDescriptor:desc];
+    if (tex) {
+        cachedTex = tex;
+        cachedW = w;
+        cachedH = h;
+    }
+    return tex;
 }
 
 static void (*orig_renderAtTime)(id self, SEL _cmd, double time, CMFRect viewport, id cmdBuf, id passDesc) = NULL;
@@ -552,68 +559,50 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
         if (orig_renderAtTime) orig_renderAtTime(self, _cmd, time, viewport, cmdBuf, passDesc);
         return;
     }
+
     static int rCount = 0;
-    static CFAbsoluteTime lastLog = 0;
-    static BOOL dumpedMeta = NO;
     rCount++;
     int cur = rCount;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    BOOL shouldLog = (cur <= 2) || ((now - lastLog) > 3.0);
-    if (shouldLog) lastLog = now;
 
-    if (!dumpedMeta) {
-        dumpedMeta = YES;
-        Class vfxTx = NSClassFromString(@"VFXTransaction");
-        BOOL hasRen = [self respondsToSelector:@selector(hasRenderableObjects)] ? [self hasRenderableObjects] : NO;
-        BOOL arM = [self respondsToSelector:@selector(arMode)] ? [self arMode] : NO;
-        BOOL warm = [self respondsToSelector:@selector(isWarmingUp)] ? [self isWarmingUp] : NO;
-        NSUInteger rMode = [self respondsToSelector:@selector(renderMode)] ? [self renderMode] : 99;
-        id world = [self respondsToSelector:@selector(world)] ? [self world] : nil;
-
-        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
-        id avNode = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
-        double avOp = cmf_readOpacity(avNode);
-
-        NSString *encOrig = cmf_enc([self class], "renderAtTime:viewport:commandBuffer:passDescriptor:");
-        NSString *encCek = cmf_enc([self class], "_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:");
-        NSString *encVfx = cmf_enc([self class], "renderWithViewport:commandBuffer:passDescriptor:");
-
-        cmf_diag([NSString stringWithFormat:@"VFX world=%@ hasRen=%d ar=%d warm=%d rMode=%lu op=%.2f vfxFlush=%d",
-                  world ? NSStringFromClass([world class]) : @"nil",
-                  hasRen ? 1 : 0, arM ? 1 : 0, warm ? 1 : 0, (unsigned long)rMode, avOp,
-                  (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) ? 1 : 0]);
-        cmf_diag([NSString stringWithFormat:@"ENC orig=%@ cek=%@ vfx=%@", encOrig, encCek, encVfx]);
-    }
-
-    if (shouldLog && cmdBuf && [cmdBuf respondsToSelector:@selector(addCompletedHandler:)]) {
-        [cmdBuf addCompletedHandler:^(id buf) {
-            NSUInteger st = [buf respondsToSelector:@selector(status)] ? [buf status] : 0;
-            NSError *err = [buf respondsToSelector:@selector(error)] ? [buf error] : nil;
-            if (err || st != 4) {
-                cmf_diag([NSString stringWithFormat:@"mtl#%d st=%lu err=%@", cur, (unsigned long)st, err ? err.localizedDescription : @"none"]);
-            }
-        }];
-    }
-
-    Class vfxTx = NSClassFromString(@"VFXTransaction");
-    int mode = gRenderTryMode;
-    if (mode == 1) {
-        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
-        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
-        if ([self respondsToSelector:@selector(renderWithViewport:commandBuffer:passDescriptor:)]) {
-            [self renderWithViewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
-            return;
+    if (gWantSnap && cur >= 3) {
+        gWantSnap = NO;
+        if ([self respondsToSelector:@selector(snapshotImageWithSize:)]) {
+            CMFSize sz = { 120.0, 160.0 };
+            id img = [self snapshotImageWithSize:sz];
+            typedef NSData *(*FnPNG)(id);
+            FnPNG pPNG = (FnPNG)dlsym(RTLD_DEFAULT, "UIImagePNGRepresentation");
+            NSData *png = (img && pPNG) ? pPNG(img) : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                gPreviewImage = img;
+                cmf_updateBannerOnMain();
+            });
+            cmf_diag([NSString stringWithFormat:@"SNAP img=%@ png=%luB", img ? @"OK" : @"nil", (unsigned long)png.length]);
         }
-    } else if (mode == 2) {
-        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
-        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
-        if ([self respondsToSelector:@selector(setAvt_antialiasingMode:)]) [self setAvt_antialiasingMode:0];
-    } else if (mode == 3) {
-        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
-        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
-        if ([self respondsToSelector:@selector(_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:)]) {
-            [self _cek_renderAtTime:time enableAntialiasing:NO viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
-            return;
+    }
+
+    if (gFixMode == 3 && cmdBuf && passDesc) {
+        id dev = [cmdBuf respondsToSelector:@selector(device)] ? [cmdBuf device] : nil;
+        id dTex = cmf_depthTextureForDevice(dev, (NSUInteger)viewport.width, (NSUInteger)viewport.height);
+        id da = [passDesc respondsToSelector:@selector(depthAttachment)] ? [passDesc depthAttachment] : nil;
+        if (dTex && da) {
+            [da setTexture:dTex];
+            [da setLoadAction:2];
+            [da setStoreAction:0];
+            [da setClearDepth:1.0];
+        }
+    }
+
+    if (cmdBuf && [cmdBuf respondsToSelector:@selector(addCompletedHandler:)] && (cur <= 2 || gFixMode == 3)) {
+        static int errLogs = 0;
+        if (errLogs < 8) {
+            errLogs++;
+            [cmdBuf addCompletedHandler:^(id buf) {
+                NSUInteger st = [buf respondsToSelector:@selector(status)] ? [buf status] : 0;
+                NSError *err = [buf respondsToSelector:@selector(error)] ? [buf error] : nil;
+                if (err || st != 4) {
+                    cmf_diag([NSString stringWithFormat:@"mtl#%d st=%lu err=%@", cur, (unsigned long)st, err ? err.localizedDescription : @"none"]);
+                }
+            }];
         }
     }
 
@@ -663,12 +652,7 @@ static void ClipsMemojiFixInit(void) {
     if (cmf_replaceInstanceMethod("AVTRenderer", "setEnableDepthMask:withFlippedDepth:", (IMP)cmf_setEnableDepthMask, (IMP *)&orig_setEnableDepthMask)) ok++; else [miss addObject:@"dm"];
     if (cmf_replaceInstanceMethod("AVTRenderer", "renderAtTime:viewport:commandBuffer:passDescriptor:", (IMP)cmf_renderAtTime, (IMP *)&orig_renderAtTime)) ok++; else [miss addObject:@"scn"];
 
-    typedef uint64_t (*FnVer)(void);
-    FnVer pVer = (FnVer)dlsym(RTLD_DEFAULT, "AVTAvatarKitVersionNumber");
-    uint64_t ver = pVer ? pVer() : 0;
-
-    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/10 miss=[%@] avkVer=%llu",
-              ok, [miss componentsJoinedByString:@","], (unsigned long long)ver]);
+    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/10 miss=[%@]", ok, [miss componentsJoinedByString:@","]]);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         cmf_updateBannerOnMain();
