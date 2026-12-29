@@ -45,6 +45,14 @@ typedef struct {
 - (NSArray *)childNodes;
 - (id)avatarNode;
 - (id)pointOfView;
+- (id)renderGraph;
+- (id)legacyRenderer;
+- (id)_legacyRenderer;
+- (id)avtRendererTechnique;
+- (id)geometry;
+- (id)model;
+- (id)colorAttachments;
+- (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (BOOL)isHidden;
 - (BOOL)hasRenderableObjects;
 - (BOOL)arMode;
@@ -455,6 +463,44 @@ static BOOL cmf_setupHeadPose(id self, SEL _cmd, id frame, id renderer, NSIntege
     return orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
 }
 
+static BOOL cmf_quickCheckNonZero(void *pb) {
+    if (!pb) return NO;
+    typedef size_t (*FnSize)(void *);
+    typedef int (*FnLock)(void *, uint64_t);
+    typedef void *(*FnBase)(void *);
+    static FnSize pGetW, pGetH, pGetBPR;
+    static FnLock pLock, pUnlock;
+    static FnBase pBase;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        pGetW = (FnSize)dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
+        pGetH = (FnSize)dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
+        pGetBPR = (FnSize)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRow");
+        pLock = (FnLock)dlsym(RTLD_DEFAULT, "CVPixelBufferLockBaseAddress");
+        pUnlock = (FnLock)dlsym(RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress");
+        pBase = (FnBase)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddress");
+    });
+    if (!pGetW || !pGetH || !pGetBPR || !pLock || !pUnlock || !pBase) return NO;
+    size_t w = pGetW(pb), h = pGetH(pb), bpr = pGetBPR(pb);
+    if (w == 0 || h == 0 || bpr < w * 4) return NO;
+    BOOL hit = NO;
+    if (pLock(pb, 1) == 0) {
+        const uint8_t *base = (const uint8_t *)pBase(pb);
+        if (base) {
+            size_t ys[3] = { h / 4, h / 2, (h * 3) / 4 };
+            size_t xs[3] = { w / 4, w / 2, (w * 3) / 4 };
+            for (int iy = 0; iy < 3 && !hit; iy++) {
+                const uint32_t *row = (const uint32_t *)(base + ys[iy] * bpr);
+                for (int ix = 0; ix < 3; ix++) {
+                    if (row[xs[ix]] != 0) { hit = YES; break; }
+                }
+            }
+        }
+        pUnlock(pb, 1);
+    }
+    return hit;
+}
+
 static void (*orig_renderAnimoji)(id self, SEL _cmd, id renderer, CMFTime pts, id frame, id depthData, id completion) = NULL;
 static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id frame, id depthData, id completion) {
     if (renderer) gLastRenderer = renderer;
@@ -463,24 +509,25 @@ static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id fr
     count++;
     int curCount = count;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    BOOL shouldInspect = (curCount <= 2) || ((now - lastInspect) > 2.0);
-    if (shouldInspect) lastInspect = now;
+    BOOL periodic = (curCount <= 2) || ((now - lastInspect) > 2.0);
+    if (periodic) lastInspect = now;
 
-    if (!shouldInspect || !orig_renderAnimoji) {
-        if (orig_renderAnimoji) orig_renderAnimoji(self, _cmd, renderer, pts, frame, depthData, completion);
-        return;
-    }
+    if (!orig_renderAnimoji) return;
 
     void (^origBlock)(void *) = (void (^)(void *))completion;
     void (^wrapped)(void *) = ^(void *pixelBuffer) {
-        NSString *pxInfo = cmf_inspectPixelBuffer(pixelBuffer);
-        BOOL dm = (renderer && [renderer respondsToSelector:NSSelectorFromString(@"enableDepthMask")])
-            ? ((BOOL (*)(id, SEL))objc_msgSend)(renderer, NSSelectorFromString(@"enableDepthMask")) : NO;
-        BOOL hr = (renderer && [renderer respondsToSelector:@selector(hasRenderableObjects)])
-            ? [renderer hasRenderableObjects] : NO;
-        BOOL ar = (renderer && [renderer respondsToSelector:@selector(arMode)])
-            ? [renderer arMode] : NO;
-        cmf_diag([NSString stringWithFormat:@"rnd#%d f=%d dm=%d hr=%d ar=%d %@", curCount, gFixMode, dm ? 1 : 0, hr ? 1 : 0, ar ? 1 : 0, pxInfo]);
+        BOOL hit = cmf_quickCheckNonZero(pixelBuffer);
+        if (periodic || hit) {
+            NSString *pxInfo = cmf_inspectPixelBuffer(pixelBuffer);
+            BOOL dm = (renderer && [renderer respondsToSelector:NSSelectorFromString(@"enableDepthMask")])
+                ? ((BOOL (*)(id, SEL))objc_msgSend)(renderer, NSSelectorFromString(@"enableDepthMask")) : NO;
+            BOOL hr = (renderer && [renderer respondsToSelector:@selector(hasRenderableObjects)])
+                ? [renderer hasRenderableObjects] : NO;
+            BOOL ar = (renderer && [renderer respondsToSelector:@selector(arMode)])
+                ? [renderer arMode] : NO;
+            cmf_diag([NSString stringWithFormat:@"%@rnd#%d f=%d dm=%d hr=%d ar=%d %@",
+                      hit ? @"HIT! " : @"", curCount, gFixMode, dm ? 1 : 0, hr ? 1 : 0, ar ? 1 : 0, pxInfo]);
+        }
         if (origBlock) origBlock(pixelBuffer);
     };
     orig_renderAnimoji(self, _cmd, renderer, pts, frame, depthData, wrapped);
@@ -507,6 +554,23 @@ static id cmf_depthTextureForDevice(id device, NSUInteger w, NSUInteger h) {
     return tex;
 }
 
+static void cmf_dumpTree(id node, int depth, int *budget, NSMutableArray<NSString *> *out) {
+    if (!node || depth > 4 || *budget <= 0) return;
+    (*budget)--;
+    BOOL hid = [node respondsToSelector:@selector(isHidden)] ? [node isHidden] : NO;
+    id geo = [node respondsToSelector:@selector(geometry)] ? [node geometry] : nil;
+    id mdl = [node respondsToSelector:@selector(model)] ? [node model] : nil;
+    [out addObject:[NSString stringWithFormat:@"%*s%@ h=%d g=%@ m=%@",
+                    depth * 2, "", [node description], hid ? 1 : 0,
+                    geo ? NSStringFromClass([geo class]) : @"-",
+                    mdl ? NSStringFromClass([mdl class]) : @"-"]];
+    if ([node respondsToSelector:@selector(childNodes)]) {
+        for (id ch in [node childNodes]) {
+            cmf_dumpTree(ch, depth + 1, budget, out);
+        }
+    }
+}
+
 static void (*orig_renderAtTime)(id self, SEL _cmd, double time, CMFRect viewport, id cmdBuf, id passDesc) = NULL;
 static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, id cmdBuf, id passDesc) {
     Class avtCls = NSClassFromString(@"AVTRenderer");
@@ -516,8 +580,32 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
     }
 
     static int rCount = 0;
+    static BOOL dumpedWorld = NO;
     rCount++;
     int cur = rCount;
+
+    if (!dumpedWorld && cur >= 2) {
+        dumpedWorld = YES;
+        id rg = [self respondsToSelector:@selector(renderGraph)] ? [self renderGraph] : nil;
+        id lr = [self respondsToSelector:@selector(legacyRenderer)] ? [self legacyRenderer] : nil;
+        id ulr = [self respondsToSelector:@selector(_legacyRenderer)] ? [self _legacyRenderer] : nil;
+        id tech = [self respondsToSelector:@selector(avtRendererTechnique)] ? [self avtRendererTechnique] : nil;
+        id world = [self respondsToSelector:@selector(world)] ? [self world] : nil;
+        id wRoot = (world && [world respondsToSelector:@selector(rootNode)]) ? [world rootNode] : nil;
+        cmf_diag([NSString stringWithFormat:@"STATE rg=%@ lr=%@ _lr=%@ tech=%@ world=%@ root=%@",
+                  rg ? [rg description] : @"nil",
+                  lr ? [lr description] : @"nil",
+                  ulr ? [ulr description] : @"nil",
+                  tech ? [tech description] : @"nil",
+                  world ? [world description] : @"nil",
+                  wRoot ? [wRoot description] : @"nil"]);
+        NSMutableArray<NSString *> *tree = [NSMutableArray array];
+        int budget = 24;
+        cmf_dumpTree(wRoot, 0, &budget, tree);
+        for (NSString *line in tree) {
+            cmf_diag(line);
+        }
+    }
 
     if (gPendingFixApply) {
         gPendingFixApply = NO;
@@ -570,6 +658,16 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
                     cmf_diag([NSString stringWithFormat:@"mtl#%d st=%lu err=%@", cur, (unsigned long)st, err ? err.localizedDescription : @"none"]);
                 }
             }];
+        }
+    }
+
+    if (gFixMode == 1 || gFixMode == 3) {
+        Class vfxTx = NSClassFromString(@"VFXTransaction");
+        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
+        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if ([self respondsToSelector:@selector(_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:)]) {
+            [self _cek_renderAtTime:time enableAntialiasing:NO viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
+            return;
         }
     }
 
