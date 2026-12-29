@@ -31,7 +31,6 @@ typedef struct {
 
 static BOOL gUseARMode = YES;
 static double gFocalLength = 21.0;
-static BOOL gDropdownOpen = NO;
 static BOOL gDebugModalOpen = NO;
 static NSInteger gDebugPage = 0; // 0 = root menu, 1 = Memoji
 static BOOL gModalNeedsRebuild = YES;
@@ -135,17 +134,11 @@ static void cmf_loadPresetForEffect(NSString *effectID) {
         gFocalLength = def ? def.doubleValue : 21.0;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gDropdownOpen) gModalNeedsRebuild = YES;
         cmf_updateUIOnMain();
     });
 }
 
 #pragma mark - Centered Debug Pill & Modal Menu UI
-
-static const double kDropdownValues[14] = {
-    16.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
-    24.0, 25.0, 26.0, 28.0, 30.0, 33.0, 36.0
-};
 
 @interface CMFDbgPill : NSObject
 - (void)handleOpenDebugTap:(id)sender;
@@ -155,8 +148,6 @@ static const double kDropdownValues[14] = {
 - (void)handleModeTap:(id)sender;
 - (void)handleMinusTap:(id)sender;
 - (void)handlePlusTap:(id)sender;
-- (void)handleDropdownToggle:(id)sender;
-- (void)handleDropdownPick:(id)sender;
 - (void)handleCopyDebugTap:(id)sender;
 - (void)handleResetTap:(id)sender;
 @end
@@ -166,7 +157,6 @@ static const double kDropdownValues[14] = {
     gDebugModalOpen = !gDebugModalOpen;
     if (gDebugModalOpen) {
         gDebugPage = 0;
-        gDropdownOpen = NO;
         gModalNeedsRebuild = YES;
     }
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
@@ -174,20 +164,17 @@ static const double kDropdownValues[14] = {
 
 - (void)handleCloseModalTap:(id)sender {
     gDebugModalOpen = NO;
-    gDropdownOpen = NO;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
 - (void)handleOpenMemojiPageTap:(id)sender {
     gDebugPage = 1;
-    gDropdownOpen = NO;
     gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
 - (void)handleBackTap:(id)sender {
     gDebugPage = 0;
-    gDropdownOpen = NO;
     gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
@@ -203,7 +190,6 @@ static const double kDropdownValues[14] = {
     if (gFocalLength > 10.0) gFocalLength -= 1.0;
     cmf_savePresetForCurrent();
     cmf_diag([NSString stringWithFormat:@"%@ -> %@ %.0fmm", gCurrentEffectID ?: @"?", gUseARMode ? @"AR" : @"CM", gFocalLength]);
-    if (gDropdownOpen) gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
@@ -211,27 +197,6 @@ static const double kDropdownValues[14] = {
     if (gFocalLength < 60.0) gFocalLength += 1.0;
     cmf_savePresetForCurrent();
     cmf_diag([NSString stringWithFormat:@"%@ -> %@ %.0fmm", gCurrentEffectID ?: @"?", gUseARMode ? @"AR" : @"CM", gFocalLength]);
-    if (gDropdownOpen) gModalNeedsRebuild = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
-}
-
-- (void)handleDropdownToggle:(id)sender {
-    gDropdownOpen = !gDropdownOpen;
-    gModalNeedsRebuild = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
-}
-
-- (void)handleDropdownPick:(id)sender {
-    id view = ((id (*)(id, SEL))objc_msgSend)(sender, NSSelectorFromString(@"view"));
-    NSInteger tag = view ? ((NSInteger (*)(id, SEL))objc_msgSend)(view, NSSelectorFromString(@"tag")) : 0;
-    NSInteger idx = tag - 0xC12000;
-    if (idx >= 0 && idx < 14) {
-        gFocalLength = kDropdownValues[idx];
-        cmf_savePresetForCurrent();
-        cmf_diag([NSString stringWithFormat:@"%@ -> %@ %.0fmm", gCurrentEffectID ?: @"?", gUseARMode ? @"AR" : @"CM", gFocalLength]);
-    }
-    gDropdownOpen = NO;
-    gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
@@ -277,7 +242,6 @@ static const double kDropdownValues[14] = {
     cmf_diag(@"CMF reset all Memoji presets to optimal defaults");
 
     gResetFlash = YES;
-    if (gDropdownOpen) gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         gResetFlash = NO;
@@ -461,8 +425,7 @@ static void cmf_updateUIOnMain(void) {
     }
 
     double cardW = (winBounds.width > 346.0) ? 310.0 : (winBounds.width - 36.0);
-    double gridH = (gDebugPage == 1 && gDropdownOpen) ? 84.0 : 0.0;
-    double cardH = (gDebugPage == 0) ? 122.0 : (226.0 + gridH);
+    double cardH = (gDebugPage == 0) ? 122.0 : 226.0;
     double cardX = (winBounds.width - cardW) * 0.5;
     double cardY = (winBounds.height - cardH) * 0.5;
 
@@ -485,7 +448,6 @@ static void cmf_updateUIOnMain(void) {
         id divBg     = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 1.0, 0.12);
         id rowBg     = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.22, 0.85);
         id ctrlBg    = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.25, 0.90);
-        id chipBg    = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.20, 0.88);
         id blueBg    = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.14, 0.45, 0.90, 0.92);
         id redBg     = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.86, 0.20, 0.20, 0.95);
         id accentTxt = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.40, 0.68, 1.0, 1.0);
@@ -524,7 +486,7 @@ static void cmf_updateUIOnMain(void) {
 
             id modeBtn  = cmf_makeLabel(innerX, r1Y, modeW, r1H, kModeTag, @"AR", 14.0, 1, 10.0, blueBg, nil, @selector(handleModeTap:));
             id minusBtn = cmf_makeLabel(innerX + modeW + gap, r1Y, pmW, r1H, 0xC119E1, @"-", 20.0, 1, 10.0, ctrlBg, nil, @selector(handleMinusTap:));
-            id valBtn   = cmf_makeLabel(innerX + modeW + gap + pmW + gap, r1Y, valW, r1H, kValTag, @"21mm ▾", 14.0, 1, 10.0, rowBg, nil, @selector(handleDropdownToggle:));
+            id valBtn   = cmf_makeLabel(innerX + modeW + gap + pmW + gap, r1Y, valW, r1H, kValTag, @"21mm", 14.0, 1, 10.0, rowBg, nil, NULL);
             id plusBtn  = cmf_makeLabel(innerX + modeW + gap + pmW + gap + valW + gap, r1Y, pmW, r1H, 0xC119E2, @"+", 20.0, 1, 10.0, ctrlBg, nil, @selector(handlePlusTap:));
 
             if (modeBtn)  ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), modeBtn);
@@ -532,25 +494,7 @@ static void cmf_updateUIOnMain(void) {
             if (valBtn)   ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), valBtn);
             if (plusBtn)  ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), plusBtn);
 
-            if (gDropdownOpen) {
-                double gY = r1Y + r1H + 8.0;
-                double cGap = 4.0;
-                double cW = (innerW - cGap * 6.0) / 7.0;
-                double cH = 34.0;
-                for (int i = 0; i < 14; i++) {
-                    int col = i % 7;
-                    int row = i / 7;
-                    double cx = innerX + col * (cW + cGap);
-                    double cy = gY + row * (cH + 4.0);
-                    double diff = gFocalLength - kDropdownValues[i];
-                    BOOL sel = (diff > -0.25 && diff < 0.25);
-                    NSString *ct = [NSString stringWithFormat:@"%.0f", kDropdownValues[i]];
-                    id chip = cmf_makeLabel(cx, cy, cW, cH, 0xC12000 + i, ct, 12.5, 1, 8.0, sel ? blueBg : chipBg, nil, @selector(handleDropdownPick:));
-                    if (chip) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), chip);
-                }
-            }
-
-            double r2Y = r1Y + r1H + 10.0 + gridH;
+            double r2Y = r1Y + r1H + 10.0;
             id copyBtn = cmf_makeCopyInfoButton(innerX, r2Y, innerW, 44.0, kCopyBtnTag, rowBg, @selector(handleCopyDebugTap:));
             if (copyBtn) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), copyBtn);
 
@@ -584,7 +528,7 @@ static void cmf_updateUIOnMain(void) {
         }
         id valBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kValTag);
         if (valBtn) {
-            NSString *vt = [NSString stringWithFormat:@"%.0fmm %@", gFocalLength, gDropdownOpen ? @"▴" : @"▾"];
+            NSString *vt = [NSString stringWithFormat:@"%.0fmm", gFocalLength];
             ((void (*)(id, SEL, id))objc_msgSend)(valBtn, NSSelectorFromString(@"setText:"), vt);
         }
         id copyBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kCopyBtnTag);
