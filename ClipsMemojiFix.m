@@ -231,6 +231,7 @@ static double cmf_readNumberProp(id obj, const char *selName) {
 
 static IMP orig_setFocalLength = NULL;
 static BOOL gSetFLFloat = NO;
+static _Thread_local BOOL gBlockClipsSetFL = NO;
 
 static void cmf_applyFocalLength(id cam, double val) {
     if (!cam || !orig_setFocalLength || val < 1.0) return;
@@ -239,27 +240,27 @@ static void cmf_applyFocalLength(id cam, double val) {
 }
 
 static void cmf_setFocalLength_d(id self, SEL _cmd, double val) {
-    if (gAlignMode == 2 || val < 1.0) return;
+    if (gBlockClipsSetFL || gAlignMode == 2 || val < 1.0) return;
     if (orig_setFocalLength) ((void (*)(id, SEL, double))orig_setFocalLength)(self, _cmd, val);
 }
 
 static void cmf_setFocalLength_f(id self, SEL _cmd, float val) {
-    if (gAlignMode == 2 || val < 1.0f) return;
+    if (gBlockClipsSetFL || gAlignMode == 2 || val < 1.0f) return;
     if (orig_setFocalLength) ((void (*)(id, SEL, float))orig_setFocalLength)(self, _cmd, val);
 }
 
 static double (*orig_focalLengthForFrame)(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) = NULL;
 static double cmf_focalLengthForFrame(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) {
-    double fl = orig_focalLengthForFrame ? orig_focalLengthForFrame(self, _cmd, frame, size, ifOri) : 0.0;
     if (gAlignMode == 2) {
         return 33.331;
     }
-    if (fl >= 5.0 && fl <= 100.0) {
-        return fl;
-    }
 
-    // Recompute focalLength directly from ARFrame.camera.intrinsics using VFXCamera.sensorHeight
-    // (because Clips reads VFXCamera.sensorHeight as double while iOS 27 returns float -> ~0.0).
+    double result = 24.0;
+    id r = gLastRenderer ?: ([self respondsToSelector:@selector(renderer)] ? [self renderer] : nil);
+    id pov = (r && [r respondsToSelector:@selector(pointOfView)]) ? [r pointOfView] : nil;
+    id vfxCam = (pov && [pov respondsToSelector:@selector(camera)]) ? [pov camera] : nil;
+
+    // Recompute focalLength directly from ARFrame.camera.intrinsics and write it with the right ABI (float vs double).
     if (frame && [frame respondsToSelector:@selector(camera)]) {
         id arCam = [frame camera];
         if (arCam && [arCam respondsToSelector:@selector(intrinsics)] && [arCam respondsToSelector:@selector(imageResolution)]) {
@@ -269,9 +270,6 @@ static double cmf_focalLengthForFrame(id self, SEL _cmd, id frame, CMFSize size,
             double fy = (double)intr.columns[1][1];
             double fpx = (fy > 1.0) ? fy : fx;
 
-            id r = [self respondsToSelector:@selector(renderer)] ? [self renderer] : gLastRenderer;
-            id pov = (r && [r respondsToSelector:@selector(pointOfView)]) ? [r pointOfView] : nil;
-            id vfxCam = (pov && [pov respondsToSelector:@selector(camera)]) ? [pov camera] : nil;
             double sensorH = cmf_readNumberProp(vfxCam, "sensorHeight");
             if (sensorH < 1.0 || sensorH > 100.0) sensorH = 24.0;
 
@@ -285,20 +283,24 @@ static double cmf_focalLengthForFrame(id self, SEL _cmd, id frame, CMFSize size,
                 double fillScale = (scaleX > scaleY) ? scaleX : scaleY;
                 double workingF = fpx * fillScale;
                 double computed = sensorH * (workingF / size.height);
-
-                static int logs = 0;
-                if (logs < 4) {
-                    logs++;
-                    cmf_diag([NSString stringWithFormat:@"FL fx=%.1f fy=%.1f res=(%.0f,%.0f) sz=(%.0f,%.0f) sh=%.1f -> %.2fmm",
-                              fx, fy, res.width, res.height, size.width, size.height, sensorH, computed]);
-                }
                 if (computed >= 8.0 && computed <= 80.0) {
-                    return computed;
+                    result = computed;
                 }
             }
         }
     }
-    return 24.0;
+
+    if (vfxCam) {
+        cmf_applyFocalLength(vfxCam, result);
+        static int logs = 0;
+        if (logs < 4) {
+            logs++;
+            cmf_diag([NSString stringWithFormat:@"APPLIED fl=%.2f->%.2f fov=%.2f mode=%d cam=%@",
+                      result, cmf_readNumberProp(vfxCam, "focalLength"),
+                      cmf_readNumberProp(vfxCam, "fieldOfView"), gAlignMode, [vfxCam description]]);
+        }
+    }
+    return result;
 }
 
 static void (*orig_setEnableDepthMask)(id self, SEL _cmd, BOOL enable, BOOL flipped) = NULL;
@@ -332,7 +334,10 @@ static BOOL cmf_setupHeadPose(id self, SEL _cmd, id frame, id renderer, NSIntege
             }
         }
     }
-    return orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
+    gBlockClipsSetFL = YES;
+    BOOL ok = orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
+    gBlockClipsSetFL = NO;
+    return ok;
 }
 
 static id (*orig_createNewRendererForPuppet)(id self, SEL _cmd, id puppet) = NULL;
