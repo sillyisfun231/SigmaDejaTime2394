@@ -11,7 +11,7 @@ typedef struct {
 typedef struct {
     double width, height;
 } CMFSize;
-
+// We never go out of style!
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
