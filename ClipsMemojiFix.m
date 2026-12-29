@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <os/log.h>
 
+// Pure renegedae
 // Pure C rect matching ARM64 CGRect ABI (4 doubles) so we only need -framework Foundation
 typedef struct {
     double x;
