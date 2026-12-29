@@ -11,7 +11,7 @@ typedef struct {
 typedef struct {
     double width, height;
 } CMFSize;
-// We never go out of style!
+
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
@@ -109,7 +109,9 @@ static void cmf_savePresetForCurrent(void) {
     if (gCurrentEffectID.length == 0) return;
     NSString *key = [NSString stringWithFormat:@"CMF_v2_%@", gCurrentEffectID.lowercaseString];
     NSDictionary *val = @{ @"ar": @(gUseARMode), @"fl": @(gFocalLength) };
-    [[NSUserDefaults standardUserDefaults] setObject:val forKey:key];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:val forKey:key];
+    [ud synchronize];
 }
 
 static void cmf_loadPresetForEffect(NSString *effectID) {
@@ -128,11 +130,18 @@ static void cmf_loadPresetForEffect(NSString *effectID) {
         gFocalLength = def ? def.doubleValue : 21.0;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (gDropdownOpen) gModalNeedsRebuild = YES;
         cmf_updateUIOnMain();
     });
 }
 
-#pragma mark - Top-center split pill & dropdown UI
+#pragma mark - Centered Debug Pill & Modal Menu UI
+
+static BOOL gDebugModalOpen = NO;
+static NSInteger gDebugPage = 0; // 0 = root menu, 1 = Memoji
+static BOOL gModalNeedsRebuild = YES;
+static BOOL gCopiedFlash = NO;
+static BOOL gResetFlash = NO;
 
 static const double kDropdownValues[14] = {
     16.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
@@ -140,15 +149,50 @@ static const double kDropdownValues[14] = {
 };
 
 @interface CMFDbgPill : NSObject
+- (void)handleOpenDebugTap:(id)sender;
+- (void)handleCloseModalTap:(id)sender;
+- (void)handleOpenMemojiPageTap:(id)sender;
+- (void)handleBackTap:(id)sender;
 - (void)handleModeTap:(id)sender;
 - (void)handleMinusTap:(id)sender;
 - (void)handlePlusTap:(id)sender;
 - (void)handleDropdownToggle:(id)sender;
 - (void)handleDropdownPick:(id)sender;
-- (void)handleDbgTap:(id)sender;
+- (void)handleCopyDebugTap:(id)sender;
+- (void)handleResetTap:(id)sender;
 @end
 
 @implementation CMFDbgPill
+- (void)handleOpenDebugTap:(id)sender {
+    gDebugModalOpen = !gDebugModalOpen;
+    if (gDebugModalOpen) {
+        gDebugPage = 0;
+        gDropdownOpen = NO;
+        gModalNeedsRebuild = YES;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
+}
+
+- (void)handleCloseModalTap:(id)sender {
+    gDebugModalOpen = NO;
+    gDropdownOpen = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
+}
+
+- (void)handleOpenMemojiPageTap:(id)sender {
+    gDebugPage = 1;
+    gDropdownOpen = NO;
+    gModalNeedsRebuild = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
+}
+
+- (void)handleBackTap:(id)sender {
+    gDebugPage = 0;
+    gDropdownOpen = NO;
+    gModalNeedsRebuild = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
+}
+
 - (void)handleModeTap:(id)sender {
     gUseARMode = !gUseARMode;
     cmf_savePresetForCurrent();
@@ -160,6 +204,7 @@ static const double kDropdownValues[14] = {
     if (gFocalLength > 10.0) gFocalLength -= 1.0;
     cmf_savePresetForCurrent();
     cmf_diag([NSString stringWithFormat:@"%@ -> %@ %.0fmm", gCurrentEffectID ?: @"?", gUseARMode ? @"AR" : @"CM", gFocalLength]);
+    if (gDropdownOpen) gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
@@ -167,11 +212,13 @@ static const double kDropdownValues[14] = {
     if (gFocalLength < 60.0) gFocalLength += 1.0;
     cmf_savePresetForCurrent();
     cmf_diag([NSString stringWithFormat:@"%@ -> %@ %.0fmm", gCurrentEffectID ?: @"?", gUseARMode ? @"AR" : @"CM", gFocalLength]);
+    if (gDropdownOpen) gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
 - (void)handleDropdownToggle:(id)sender {
     gDropdownOpen = !gDropdownOpen;
+    gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
@@ -185,10 +232,11 @@ static const double kDropdownValues[14] = {
         cmf_diag([NSString stringWithFormat:@"%@ -> %@ %.0fmm", gCurrentEffectID ?: @"?", gUseARMode ? @"AR" : @"CM", gFocalLength]);
     }
     gDropdownOpen = NO;
+    gModalNeedsRebuild = YES;
     dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
 }
 
-- (void)handleDbgTap:(id)sender {
+- (void)handleCopyDebugTap:(id)sender {
     NSString *full = nil;
     @synchronized (cmf_allLines()) {
         full = [cmf_allLines() componentsJoinedByString:@"\n"];
@@ -198,6 +246,44 @@ static const double kDropdownValues[14] = {
         id pb = ((id (*)(id, SEL))objc_msgSend)(pbCls, NSSelectorFromString(@"generalPasteboard"));
         if (pb) ((void (*)(id, SEL, id))objc_msgSend)(pb, NSSelectorFromString(@"setString:"), full);
     }
+    gCopiedFlash = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        gCopiedFlash = NO;
+        cmf_updateUIOnMain();
+    });
+}
+
+- (void)handleResetTap:(id)sender {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSDictionary *all = [ud dictionaryRepresentation];
+    for (NSString *k in all.allKeys) {
+        if ([k hasPrefix:@"CMF_v2_"]) {
+            [ud removeObjectForKey:k];
+        }
+    }
+    [ud synchronize];
+
+    gUseARMode = YES;
+    if (gCurrentEffectID.length > 0) {
+        NSNumber *def = cmf_defaultFocalLengths()[gCurrentEffectID.lowercaseString];
+        gFocalLength = def ? def.doubleValue : 21.0;
+    } else {
+        gFocalLength = 21.0;
+    }
+    id r = gLastRenderer;
+    if (r && [r respondsToSelector:@selector(setArMode:)]) {
+        [r setArMode:YES];
+    }
+    cmf_diag(@"CMF reset all Memoji presets to optimal defaults");
+
+    gResetFlash = YES;
+    if (gDropdownOpen) gModalNeedsRebuild = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ cmf_updateUIOnMain(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        gResetFlash = NO;
+        cmf_updateUIOnMain();
+    });
 }
 @end
 
@@ -228,7 +314,23 @@ static id cmf_findKeyWindow(void) {
     return win;
 }
 
-static id cmf_makeLabel(double x, double y, double w, double h, NSInteger tag, NSString *title, double fontSize, id bgColor, SEL action) {
+static void cmf_styleLayer(id view, double radius, double borderWidth, double borderAlpha) {
+    SEL layerSel = NSSelectorFromString(@"layer");
+    if (!view || ![view respondsToSelector:layerSel]) return;
+    id layer = ((id (*)(id, SEL))objc_msgSend)(view, layerSel);
+    if (!layer) return;
+    ((void (*)(id, SEL, double))objc_msgSend)(layer, NSSelectorFromString(@"setCornerRadius:"), radius);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, NSSelectorFromString(@"setMasksToBounds:"), YES);
+    if (borderWidth > 0.0) {
+        Class colorCls = NSClassFromString(@"UIColor");
+        id bc = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 1.0, borderAlpha);
+        void *cg = bc ? ((void *(*)(id, SEL))objc_msgSend)(bc, NSSelectorFromString(@"CGColor")) : NULL;
+        ((void (*)(id, SEL, double))objc_msgSend)(layer, NSSelectorFromString(@"setBorderWidth:"), borderWidth);
+        if (cg) ((void (*)(id, SEL, void *))objc_msgSend)(layer, NSSelectorFromString(@"setBorderColor:"), cg);
+    }
+}
+
+static id cmf_makeLabel(double x, double y, double w, double h, NSInteger tag, NSString *title, double fontSize, NSInteger align, double radius, id bgColor, id textColor, SEL action) {
     Class labelCls = NSClassFromString(@"UILabel");
     Class colorCls = NSClassFromString(@"UIColor");
     Class fontCls = NSClassFromString(@"UIFont");
@@ -239,23 +341,15 @@ static id cmf_makeLabel(double x, double y, double w, double h, NSInteger tag, N
     id lbl = [labelCls new];
     ((void (*)(id, SEL, CMFRect))objc_msgSend)(lbl, NSSelectorFromString(@"setFrame:"), f);
     ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, NSSelectorFromString(@"setTag:"), tag);
-    ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, NSSelectorFromString(@"setTextAlignment:"), 1);
+    ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, NSSelectorFromString(@"setTextAlignment:"), align);
     ((void (*)(id, SEL, BOOL))objc_msgSend)(lbl, NSSelectorFromString(@"setUserInteractionEnabled:"), YES);
     ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setText:"), title);
     ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setBackgroundColor:"), bgColor);
-    ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setTextColor:"),
-        ((id (*)(id, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor")));
+    id tc = textColor ?: ((id (*)(id, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
+    ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setTextColor:"), tc);
     id font = ((id (*)(id, SEL, double))objc_msgSend)(fontCls, NSSelectorFromString(@"boldSystemFontOfSize:"), fontSize);
     if (font) ((void (*)(id, SEL, id))objc_msgSend)(lbl, NSSelectorFromString(@"setFont:"), font);
-
-    SEL layerSel = NSSelectorFromString(@"layer");
-    if ([lbl respondsToSelector:layerSel]) {
-        id layer = ((id (*)(id, SEL))objc_msgSend)(lbl, layerSel);
-        if (layer) {
-            ((void (*)(id, SEL, double))objc_msgSend)(layer, NSSelectorFromString(@"setCornerRadius:"), 8.0);
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, NSSelectorFromString(@"setMasksToBounds:"), YES);
-        }
-    }
+    cmf_styleLayer(lbl, radius, 0.0, 0.0);
     if (action && tapCls) {
         id tap = [tapCls new];
         ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap, NSSelectorFromString(@"addTarget:action:"), cmf_pillTarget(), action);
@@ -264,108 +358,250 @@ static id cmf_makeLabel(double x, double y, double w, double h, NSInteger tag, N
     return lbl;
 }
 
+static id cmf_makeCopyInfoButton(double x, double y, double w, double h, NSInteger tag, id bgColor, SEL action) {
+    Class btnCls = NSClassFromString(@"UIButton");
+    Class colorCls = NSClassFromString(@"UIColor");
+    Class fontCls = NSClassFromString(@"UIFont");
+    Class imgCls = NSClassFromString(@"UIImage");
+    if (!btnCls || !colorCls || !fontCls) return nil;
+
+    id btn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(btnCls, NSSelectorFromString(@"buttonWithType:"), 1);
+    CMFRect f = { x, y, w, h };
+    ((void (*)(id, SEL, CMFRect))objc_msgSend)(btn, NSSelectorFromString(@"setFrame:"), f);
+    ((void (*)(id, SEL, NSInteger))objc_msgSend)(btn, NSSelectorFromString(@"setTag:"), tag);
+    ((void (*)(id, SEL, id))objc_msgSend)(btn, NSSelectorFromString(@"setBackgroundColor:"), bgColor);
+    id white = ((id (*)(id, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
+    ((void (*)(id, SEL, id))objc_msgSend)(btn, NSSelectorFromString(@"setTintColor:"), white);
+    ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(btn, NSSelectorFromString(@"setTitleColor:forState:"), white, 0);
+
+    id img = (imgCls && [imgCls respondsToSelector:NSSelectorFromString(@"systemImageNamed:")])
+        ? ((id (*)(id, SEL, id))objc_msgSend)(imgCls, NSSelectorFromString(@"systemImageNamed:"), @"doc.on.doc")
+        : nil;
+    if (img) {
+        ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(btn, NSSelectorFromString(@"setImage:forState:"), img, 0);
+    }
+    ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(btn, NSSelectorFromString(@"setTitle:forState:"), @" Debug Info", 0);
+
+    id tl = ((id (*)(id, SEL))objc_msgSend)(btn, NSSelectorFromString(@"titleLabel"));
+    id font = ((id (*)(id, SEL, double))objc_msgSend)(fontCls, NSSelectorFromString(@"boldSystemFontOfSize:"), 15.0);
+    if (tl && font) ((void (*)(id, SEL, id))objc_msgSend)(tl, NSSelectorFromString(@"setFont:"), font);
+
+    cmf_styleLayer(btn, 10.0, 0.0, 0.0);
+    ((void (*)(id, SEL, id, SEL, NSUInteger))objc_msgSend)(btn, NSSelectorFromString(@"addTarget:action:forControlEvents:"), cmf_pillTarget(), action, (NSUInteger)64);
+    return btn;
+}
+
 static void cmf_updateUIOnMain(void) {
     id win = cmf_findKeyWindow();
     if (!win) return;
 
     Class viewCls = NSClassFromString(@"UIView");
     Class colorCls = NSClassFromString(@"UIColor");
+    Class tapCls = NSClassFromString(@"UITapGestureRecognizer");
     if (!viewCls || !colorCls) return;
 
-    const NSInteger kBarTag = 0xC119F0;
-    const NSInteger kModeTag = 0xC119F1;
-    const NSInteger kValTag  = 0xC119F2;
-    const NSInteger kDropTag = 0xC119F5;
+    const NSInteger kBarTag       = 0xC119F0;
+    const NSInteger kBackdropTag  = 0xC119E8;
+    const NSInteger kModalTag     = 0xC119E9;
+    const NSInteger kTitleTag     = 0xC119EA;
+    const NSInteger kModeTag      = 0xC119F1;
+    const NSInteger kValTag       = 0xC119F2;
+    const NSInteger kCopyBtnTag   = 0xC119F3;
+    const NSInteger kResetBtnTag  = 0xC119F4;
+    const NSInteger kMemojiSubTag = 0xC119F6;
 
     CMFRect winBounds = ((CMFRect (*)(id, SEL))objc_msgSend)(win, NSSelectorFromString(@"bounds"));
-    double barW = 248.0;
-    double barH = 38.0;
-    double barX = (winBounds.width > barW + 20.0) ? ((winBounds.width - barW) * 0.5) : 60.0;
-    double barY = 54.0;
 
-    id bar = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), kBarTag);
-    if (!bar) {
-        bar = [viewCls new];
-        CMFRect bf = { barX, barY, barW, barH };
-        ((void (*)(id, SEL, CMFRect))objc_msgSend)(bar, NSSelectorFromString(@"setFrame:"), bf);
-        ((void (*)(id, SEL, NSInteger))objc_msgSend)(bar, NSSelectorFromString(@"setTag:"), kBarTag);
+    // Top-center single "Debug" pill (~25% smaller than previous 38pt height -> 28pt height)
+    double btnW = 68.0;
+    double btnH = 28.0;
+    double btnX = (winBounds.width - btnW) * 0.5;
+    double btnY = 54.0;
 
-        id bgDark = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 0.78);
-        id bgBlue = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.14, 0.45, 0.90, 0.88);
-        id bgMid  = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.18, 0.82);
-
-        id modeBtn  = cmf_makeLabel(0.0,   0.0, 52.0, barH, kModeTag, @"AR",    14.0, bgBlue, @selector(handleModeTap:));
-        id minusBtn = cmf_makeLabel(56.0,  0.0, 32.0, barH, 0xC119E1, @"-",     18.0, bgMid,  @selector(handleMinusTap:));
-        id valBtn   = cmf_makeLabel(90.0,  0.0, 74.0, barH, kValTag,  @"21 v",  14.0, bgDark, @selector(handleDropdownToggle:));
-        id plusBtn  = cmf_makeLabel(166.0, 0.0, 32.0, barH, 0xC119E2, @"+",     18.0, bgMid,  @selector(handlePlusTap:));
-        id dbgBtn   = cmf_makeLabel(202.0, 0.0, 46.0, barH, 0xC119E3, @"DBG",   12.0, bgDark, @selector(handleDbgTap:));
-
-        if (modeBtn)  ((void (*)(id, SEL, id))objc_msgSend)(bar, NSSelectorFromString(@"addSubview:"), modeBtn);
-        if (minusBtn) ((void (*)(id, SEL, id))objc_msgSend)(bar, NSSelectorFromString(@"addSubview:"), minusBtn);
-        if (valBtn)   ((void (*)(id, SEL, id))objc_msgSend)(bar, NSSelectorFromString(@"addSubview:"), valBtn);
-        if (plusBtn)  ((void (*)(id, SEL, id))objc_msgSend)(bar, NSSelectorFromString(@"addSubview:"), plusBtn);
-        if (dbgBtn)   ((void (*)(id, SEL, id))objc_msgSend)(bar, NSSelectorFromString(@"addSubview:"), dbgBtn);
-
-        ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), bar);
+    id debugPill = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), kBarTag);
+    if (!debugPill) {
+        id pillBg = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 0.72);
+        debugPill = cmf_makeLabel(btnX, btnY, btnW, btnH, kBarTag, @"Debug", 11.5, 1, 14.0, pillBg, nil, @selector(handleOpenDebugTap:));
+        if (debugPill) {
+            cmf_styleLayer(debugPill, 14.0, 1.0, 0.18);
+            ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), debugPill);
+        }
+    } else {
+        CMFRect pf = { btnX, btnY, btnW, btnH };
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(debugPill, NSSelectorFromString(@"setFrame:"), pf);
+    }
+    if (debugPill) {
+        ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"bringSubviewToFront:"), debugPill);
     }
 
-    id modeBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(bar, NSSelectorFromString(@"viewWithTag:"), kModeTag);
-    id valBtn  = ((id (*)(id, SEL, NSInteger))objc_msgSend)(bar, NSSelectorFromString(@"viewWithTag:"), kValTag);
-    if (modeBtn) {
-        ((void (*)(id, SEL, id))objc_msgSend)(modeBtn, NSSelectorFromString(@"setText:"), gUseARMode ? @"AR" : @"CM");
-        id bgMode = gUseARMode
-            ? ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.14, 0.45, 0.90, 0.88)
-            : ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.55, 0.30, 0.85, 0.88);
-        ((void (*)(id, SEL, id))objc_msgSend)(modeBtn, NSSelectorFromString(@"setBackgroundColor:"), bgMode);
+    // Center modal box
+    id backdrop = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), kBackdropTag);
+    id modal    = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), kModalTag);
+
+    if (!gDebugModalOpen) {
+        if (backdrop) ((void (*)(id, SEL, BOOL))objc_msgSend)(backdrop, NSSelectorFromString(@"setHidden:"), YES);
+        if (modal)    ((void (*)(id, SEL, BOOL))objc_msgSend)(modal, NSSelectorFromString(@"setHidden:"), YES);
+        return;
     }
-    if (valBtn) {
-        NSString *vt = [NSString stringWithFormat:@"%.0fmm %@", gFocalLength, gDropdownOpen ? @"^" : @"v"];
-        ((void (*)(id, SEL, id))objc_msgSend)(valBtn, NSSelectorFromString(@"setText:"), vt);
+
+    if (!backdrop) {
+        backdrop = [viewCls new];
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(backdrop, NSSelectorFromString(@"setFrame:"), winBounds);
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(backdrop, NSSelectorFromString(@"setTag:"), kBackdropTag);
+        ((void (*)(id, SEL, id))objc_msgSend)(backdrop, NSSelectorFromString(@"setBackgroundColor:"),
+            ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.0, 0.45));
+        if (tapCls) {
+            id tap = [tapCls new];
+            ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap, NSSelectorFromString(@"addTarget:action:"), cmf_pillTarget(), @selector(handleCloseModalTap:));
+            ((void (*)(id, SEL, id))objc_msgSend)(backdrop, NSSelectorFromString(@"addGestureRecognizer:"), tap);
+        }
+        ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), backdrop);
+    } else {
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(backdrop, NSSelectorFromString(@"setFrame:"), winBounds);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(backdrop, NSSelectorFromString(@"setHidden:"), NO);
     }
-    ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"bringSubviewToFront:"), bar);
 
-    id drop = ((id (*)(id, SEL, NSInteger))objc_msgSend)(win, NSSelectorFromString(@"viewWithTag:"), kDropTag);
-    if (!drop && gDropdownOpen) {
-        double dropW = 160.0;
-        double rowH = 36.0;
-        double dropH = 7.0 * rowH + 12.0;
-        double dropX = barX + 56.0;
-        double dropY = barY + barH + 6.0;
+    double cardW = (winBounds.width > 346.0) ? 310.0 : (winBounds.width - 36.0);
+    double gridH = (gDebugPage == 1 && gDropdownOpen) ? 84.0 : 0.0;
+    double cardH = (gDebugPage == 0) ? 122.0 : (226.0 + gridH);
+    double cardX = (winBounds.width - cardW) * 0.5;
+    double cardY = (winBounds.height - cardH) * 0.5;
 
-        drop = [viewCls new];
-        CMFRect df = { dropX, dropY, dropW, dropH };
-        ((void (*)(id, SEL, CMFRect))objc_msgSend)(drop, NSSelectorFromString(@"setFrame:"), df);
-        ((void (*)(id, SEL, NSInteger))objc_msgSend)(drop, NSSelectorFromString(@"setTag:"), kDropTag);
-        ((void (*)(id, SEL, id))objc_msgSend)(drop, NSSelectorFromString(@"setBackgroundColor:"),
-            ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.08, 0.92));
+    if (modal && gModalNeedsRebuild) {
+        ((void (*)(id, SEL))objc_msgSend)(modal, NSSelectorFromString(@"removeFromSuperview"));
+        modal = nil;
+    }
 
-        SEL layerSel = NSSelectorFromString(@"layer");
-        if ([drop respondsToSelector:layerSel]) {
-            id layer = ((id (*)(id, SEL))objc_msgSend)(drop, layerSel);
-            if (layer) {
-                ((void (*)(id, SEL, double))objc_msgSend)(layer, NSSelectorFromString(@"setCornerRadius:"), 10.0);
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, NSSelectorFromString(@"setMasksToBounds:"), YES);
+    if (!modal) {
+        gModalNeedsRebuild = NO;
+        modal = [viewCls new];
+        CMFRect mf = { cardX, cardY, cardW, cardH };
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(modal, NSSelectorFromString(@"setFrame:"), mf);
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"setTag:"), kModalTag);
+        ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"setBackgroundColor:"),
+            ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.11, 0.11, 0.13, 0.96));
+        cmf_styleLayer(modal, 18.0, 1.0, 0.16);
+
+        id clearBg   = ((id (*)(id, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"clearColor"));
+        id divBg     = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 1.0, 0.12);
+        id rowBg     = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.22, 0.85);
+        id ctrlBg    = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.25, 0.90);
+        id chipBg    = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.20, 0.88);
+        id blueBg    = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.14, 0.45, 0.90, 0.92);
+        id redBg     = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.86, 0.20, 0.20, 0.95);
+        id accentTxt = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.40, 0.68, 1.0, 1.0);
+        id closeBg   = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.26, 0.85);
+
+        if (gDebugPage == 1) {
+            id backBtn = cmf_makeLabel(10.0, 10.0, 62.0, 28.0, 0xC119EB, @"‹ Back", 14.0, 1, 8.0, clearBg, accentTxt, @selector(handleBackTap:));
+            if (backBtn) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), backBtn);
+        }
+        NSString *titleStr = (gDebugPage == 0) ? @"Debug" : @"Memoji";
+        id titleLbl = cmf_makeLabel(72.0, 10.0, cardW - 144.0, 28.0, kTitleTag, titleStr, 16.0, 1, 0.0, clearBg, nil, NULL);
+        id closeBtn = cmf_makeLabel(cardW - 38.0, 10.0, 28.0, 28.0, 0xC119EC, @"✕", 14.0, 1, 14.0, closeBg, nil, @selector(handleCloseModalTap:));
+
+        id div = [viewCls new];
+        CMFRect divf = { 0.0, 48.0, cardW, 1.0 };
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(div, NSSelectorFromString(@"setFrame:"), divf);
+        ((void (*)(id, SEL, id))objc_msgSend)(div, NSSelectorFromString(@"setBackgroundColor:"), divBg);
+
+        if (titleLbl) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), titleLbl);
+        if (closeBtn) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), closeBtn);
+        ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), div);
+
+        double innerX = 14.0;
+        double innerW = cardW - 28.0;
+
+        if (gDebugPage == 0) {
+            id memRow = cmf_makeLabel(innerX, 60.0, innerW, 46.0, kMemojiSubTag, @"Memoji  ›", 15.0, 1, 12.0, rowBg, nil, @selector(handleOpenMemojiPageTap:));
+            if (memRow) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), memRow);
+        } else {
+            double r1Y = 60.0;
+            double r1H = 44.0;
+            double modeW = 54.0;
+            double pmW = 44.0;
+            double gap = 6.0;
+            double valW = innerW - modeW - pmW - pmW - (gap * 3.0);
+
+            id modeBtn  = cmf_makeLabel(innerX, r1Y, modeW, r1H, kModeTag, @"AR", 14.0, 1, 10.0, blueBg, nil, @selector(handleModeTap:));
+            id minusBtn = cmf_makeLabel(innerX + modeW + gap, r1Y, pmW, r1H, 0xC119E1, @"-", 20.0, 1, 10.0, ctrlBg, nil, @selector(handleMinusTap:));
+            id valBtn   = cmf_makeLabel(innerX + modeW + gap + pmW + gap, r1Y, valW, r1H, kValTag, @"21mm ▾", 14.0, 1, 10.0, rowBg, nil, @selector(handleDropdownToggle:));
+            id plusBtn  = cmf_makeLabel(innerX + modeW + gap + pmW + gap + valW + gap, r1Y, pmW, r1H, 0xC119E2, @"+", 20.0, 1, 10.0, ctrlBg, nil, @selector(handlePlusTap:));
+
+            if (modeBtn)  ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), modeBtn);
+            if (minusBtn) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), minusBtn);
+            if (valBtn)   ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), valBtn);
+            if (plusBtn)  ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), plusBtn);
+
+            if (gDropdownOpen) {
+                double gY = r1Y + r1H + 8.0;
+                double cGap = 4.0;
+                double cW = (innerW - cGap * 6.0) / 7.0;
+                double cH = 34.0;
+                for (int i = 0; i < 14; i++) {
+                    int col = i % 7;
+                    int row = i / 7;
+                    double cx = innerX + col * (cW + cGap);
+                    double cy = gY + row * (cH + 4.0);
+                    double diff = gFocalLength - kDropdownValues[i];
+                    BOOL sel = (diff > -0.25 && diff < 0.25);
+                    NSString *ct = [NSString stringWithFormat:@"%.0f", kDropdownValues[i]];
+                    id chip = cmf_makeLabel(cx, cy, cW, cH, 0xC12000 + i, ct, 12.5, 1, 8.0, sel ? blueBg : chipBg, nil, @selector(handleDropdownPick:));
+                    if (chip) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), chip);
+                }
             }
+
+            double r2Y = r1Y + r1H + 10.0 + gridH;
+            id copyBtn = cmf_makeCopyInfoButton(innerX, r2Y, innerW, 44.0, kCopyBtnTag, rowBg, @selector(handleCopyDebugTap:));
+            if (copyBtn) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), copyBtn);
+
+            double r3Y = r2Y + 54.0;
+            id resetBtn = cmf_makeLabel(innerX, r3Y, innerW, 44.0, kResetBtnTag, @"Reset", 15.0, 1, 10.0, redBg, nil, @selector(handleResetTap:));
+            if (resetBtn) ((void (*)(id, SEL, id))objc_msgSend)(modal, NSSelectorFromString(@"addSubview:"), resetBtn);
         }
 
-        id itemBg = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.22, 0.85);
-        for (int i = 0; i < 14; i++) {
-            int col = i / 7;
-            int row = i % 7;
-            double ix = 6.0 + col * 75.0;
-            double iy = 6.0 + row * rowH;
-            NSString *title = [NSString stringWithFormat:@"%.0fmm", kDropdownValues[i]];
-            id item = cmf_makeLabel(ix, iy, 71.0, rowH - 4.0, 0xC12000 + i, title, 14.0, itemBg, @selector(handleDropdownPick:));
-            if (item) ((void (*)(id, SEL, id))objc_msgSend)(drop, NSSelectorFromString(@"addSubview:"), item);
-        }
-        ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), drop);
+        ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"addSubview:"), modal);
+    } else {
+        CMFRect mf = { cardX, cardY, cardW, cardH };
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(modal, NSSelectorFromString(@"setFrame:"), mf);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(modal, NSSelectorFromString(@"setHidden:"), NO);
     }
 
-    if (drop) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(drop, NSSelectorFromString(@"setHidden:"), !gDropdownOpen);
-        if (gDropdownOpen) {
-            ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"bringSubviewToFront:"), drop);
+    if (gDebugPage == 1) {
+        id titleLbl = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kTitleTag);
+        if (titleLbl) {
+            NSString *t = (gCurrentEffectID.length > 0)
+                ? [NSString stringWithFormat:@"Memoji (%@)", gCurrentEffectID]
+                : @"Memoji";
+            ((void (*)(id, SEL, id))objc_msgSend)(titleLbl, NSSelectorFromString(@"setText:"), t);
         }
+        id modeBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kModeTag);
+        if (modeBtn) {
+            ((void (*)(id, SEL, id))objc_msgSend)(modeBtn, NSSelectorFromString(@"setText:"), gUseARMode ? @"AR" : @"CM");
+            id bgMode = gUseARMode
+                ? ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.14, 0.45, 0.90, 0.92)
+                : ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithRed:green:blue:alpha:"), 0.55, 0.30, 0.85, 0.92);
+            ((void (*)(id, SEL, id))objc_msgSend)(modeBtn, NSSelectorFromString(@"setBackgroundColor:"), bgMode);
+        }
+        id valBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kValTag);
+        if (valBtn) {
+            NSString *vt = [NSString stringWithFormat:@"%.0fmm %@", gFocalLength, gDropdownOpen ? @"▴" : @"▾"];
+            ((void (*)(id, SEL, id))objc_msgSend)(valBtn, NSSelectorFromString(@"setText:"), vt);
+        }
+        id copyBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kCopyBtnTag);
+        if (copyBtn) {
+            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(copyBtn, NSSelectorFromString(@"setTitle:forState:"), gCopiedFlash ? @" Copied!" : @" Debug Info", 0);
+        }
+        id resetBtn = ((id (*)(id, SEL, NSInteger))objc_msgSend)(modal, NSSelectorFromString(@"viewWithTag:"), kResetBtnTag);
+        if (resetBtn) {
+            ((void (*)(id, SEL, id))objc_msgSend)(resetBtn, NSSelectorFromString(@"setText:"), gResetFlash ? @"Reset to Defaults ✓" : @"Reset");
+        }
+    }
+
+    ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"bringSubviewToFront:"), backdrop);
+    ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"bringSubviewToFront:"), modal);
+    if (debugPill) {
+        ((void (*)(id, SEL, id))objc_msgSend)(win, NSSelectorFromString(@"bringSubviewToFront:"), debugPill);
     }
 }
 
