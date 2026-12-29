@@ -1,14 +1,25 @@
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+
+// Pure C rect matching ARM64 CGRect ABI (4 doubles) so we only need -framework Foundation
+typedef struct {
+    double x;
+    double y;
+    double width;
+    double height;
+} CMFRect;
 
 // Safe dynamic declarations for Apple private frameworks
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
 + (id)animojiNamed:(NSString *)name;
++ (NSArray *)animojiNames;
 + (id)renderer;
 - (NSString *)effectID;
+- (NSData *)dataRepresentation;
 - (id)avatar;
 - (void)setAvatar:(id)avatar;
 - (void)setFaceTracker:(id)faceTracker;
@@ -22,6 +33,137 @@ static os_log_t cmf_log(void) {
         log = os_log_create("com.clipsmemojifix", "tweak");
     });
     return log;
+}
+
+static NSMutableArray<NSString *> *cmf_recentLines(void) {
+    static NSMutableArray<NSString *> *lines;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lines = [NSMutableArray array];
+    });
+    return lines;
+}
+
+static NSString *cmf_logPath(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return [docs stringByAppendingPathComponent:@"ClipsMemojiFix.log"];
+}
+
+static id cmf_findKeyWindow(void) {
+    Class uiAppCls = NSClassFromString(@"UIApplication");
+    if (!uiAppCls) return nil;
+    id app = ((id (*)(id, SEL))objc_msgSend)(uiAppCls, NSSelectorFromString(@"sharedApplication"));
+    if (!app) return nil;
+
+    SEL scenesSel = NSSelectorFromString(@"connectedScenes");
+    if ([app respondsToSelector:scenesSel]) {
+        NSSet *scenes = ((id (*)(id, SEL))objc_msgSend)(app, scenesSel);
+        Class windowSceneCls = NSClassFromString(@"UIWindowScene");
+        for (id scene in scenes) {
+            if (windowSceneCls && ![scene isKindOfClass:windowSceneCls]) continue;
+            SEL windowsSel = NSSelectorFromString(@"windows");
+            if (![scene respondsToSelector:windowsSel]) continue;
+            NSArray *windows = ((id (*)(id, SEL))objc_msgSend)(scene, windowsSel);
+            for (id w in windows) {
+                SEL isKeySel = NSSelectorFromString(@"isKeyWindow");
+                if ([w respondsToSelector:isKeySel] && ((BOOL (*)(id, SEL))objc_msgSend)(w, isKeySel)) {
+                    return w;
+                }
+            }
+            if (windows.count > 0) return windows.firstObject;
+        }
+    }
+
+    SEL keyWinSel = NSSelectorFromString(@"keyWindow");
+    if ([app respondsToSelector:keyWinSel]) {
+        return ((id (*)(id, SEL))objc_msgSend)(app, keyWinSel);
+    }
+    return nil;
+}
+
+static void cmf_updateBannerOnMain(void) {
+    id window = cmf_findKeyWindow();
+    if (!window) return;
+
+    const NSInteger kTag = 0xC119F1;
+    id label = ((id (*)(id, SEL, NSInteger))objc_msgSend)(window, NSSelectorFromString(@"viewWithTag:"), kTag);
+    if (!label) {
+        Class labelCls = NSClassFromString(@"UILabel");
+        Class colorCls = NSClassFromString(@"UIColor");
+        Class fontCls = NSClassFromString(@"UIFont");
+        if (!labelCls || !colorCls || !fontCls) return;
+
+        CMFRect winBounds = ((CMFRect (*)(id, SEL))objc_msgSend)(window, NSSelectorFromString(@"bounds"));
+        double w = (winBounds.width > 100.0) ? (winBounds.width - 16.0) : 360.0;
+        CMFRect frame = { 8.0, 56.0, w, 68.0 };
+
+        label = [labelCls new];
+        ((void (*)(id, SEL, CMFRect))objc_msgSend)(label, NSSelectorFromString(@"setFrame:"), frame);
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(label, NSSelectorFromString(@"setTag:"), kTag);
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(label, NSSelectorFromString(@"setNumberOfLines:"), 5);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(label, NSSelectorFromString(@"setUserInteractionEnabled:"), NO);
+
+        id bg = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.0, 0.78);
+        id fg = ((id (*)(id, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
+        id font = ((id (*)(id, SEL, double))objc_msgSend)(fontCls, NSSelectorFromString(@"monospacedSystemFontOfSize:weight:"), 9.5, 0.0);
+        if (!font) {
+            font = ((id (*)(id, SEL, double))objc_msgSend)(fontCls, NSSelectorFromString(@"systemFontOfSize:"), 9.5);
+        }
+
+        ((void (*)(id, SEL, id))objc_msgSend)(label, NSSelectorFromString(@"setBackgroundColor:"), bg);
+        ((void (*)(id, SEL, id))objc_msgSend)(label, NSSelectorFromString(@"setTextColor:"), fg);
+        if (font) ((void (*)(id, SEL, id))objc_msgSend)(label, NSSelectorFromString(@"setFont:"), font);
+
+        SEL layerSel = NSSelectorFromString(@"layer");
+        if ([label respondsToSelector:layerSel]) {
+            id layer = ((id (*)(id, SEL))objc_msgSend)(label, layerSel);
+            if (layer) {
+                ((void (*)(id, SEL, double))objc_msgSend)(layer, NSSelectorFromString(@"setCornerRadius:"), 6.0);
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, NSSelectorFromString(@"setMasksToBounds:"), YES);
+            }
+        }
+
+        ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"addSubview:"), label);
+    }
+
+    NSString *text = nil;
+    @synchronized (cmf_recentLines()) {
+        text = [cmf_recentLines() componentsJoinedByString:@"\n"];
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(label, NSSelectorFromString(@"setText:"), text ?: @"");
+    ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"bringSubviewToFront:"), label);
+}
+
+static void cmf_diag(NSString *msg) {
+    if (!msg) return;
+    os_log_info(cmf_log(), "%{public}@", msg);
+
+    @synchronized (cmf_recentLines()) {
+        NSMutableArray<NSString *> *lines = cmf_recentLines();
+        [lines addObject:msg];
+        while (lines.count > 4) {
+            [lines removeObjectAtIndex:0];
+        }
+    }
+
+    // Append to Documents/ClipsMemojiFix.log
+    NSString *line = [msg stringByAppendingString:@"\n"];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *path = cmf_logPath();
+    if (data && path) {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        } else {
+            [data writeToFile:path atomically:YES];
+        }
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cmf_updateBannerOnMain();
+    });
 }
 
 static NSURL *cmf_localStoreURL(void) {
@@ -50,9 +192,10 @@ static id cmf_localConfiguration(id self, SEL _cmd, id daemonClient, id environm
             env = [envCls defaultEnvironment];
         }
         id cfg = [cfgCls localConfigurationWithStoreLocation:cmf_localStoreURL() environment:env];
-        os_log_info(cmf_log(), "Redirected AvatarPersistence store to local Documents/MemojiStore (cfg=%{public}@)", cfg);
+        cmf_diag([NSString stringWithFormat:@"store->local cfg=%@", cfg ? NSStringFromClass([cfg class]) : @"nil"]);
         return cfg;
     }
+    cmf_diag(@"store->local FAILED (no localConfiguration selector)");
     return nil;
 }
 
@@ -71,7 +214,7 @@ static id cmf_loadBuiltinAnimoji(NSString *effectID) {
     Class animojiCls = NSClassFromString(@"AVTAnimoji");
     SEL animojiNamedSel = NSSelectorFromString(@"animojiNamed:");
     if (!animojiCls || ![animojiCls respondsToSelector:animojiNamedSel]) {
-        os_log_error(cmf_log(), "Missing AVTAnimoji/animojiNamed: for effectID=%{public}@", effectID);
+        cmf_diag([NSString stringWithFormat:@"no AVTAnimoji/animojiNamed: id=%@", effectID]);
         return nil;
     }
 
@@ -85,11 +228,6 @@ static id cmf_loadBuiltinAnimoji(NSString *effectID) {
             animoji = [animojiCls animojiNamed:tail.lowercaseString];
         }
     }
-    if (animoji) {
-        os_log_info(cmf_log(), "Loaded built-in AVTAnimoji (%{public}@) for effectID=%{public}@", NSStringFromClass([animoji class]), effectID);
-    } else {
-        os_log_error(cmf_log(), "AVTAnimoji animojiNamed: returned nil for effectID=%{public}@", effectID);
-    }
     return animoji;
 }
 
@@ -99,21 +237,25 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     NSString *effectID = (puppet && [puppet respondsToSelector:NSSelectorFromString(@"effectID")])
         ? [puppet effectID]
         : nil;
+    NSUInteger dataLen = (puppet && [puppet respondsToSelector:NSSelectorFromString(@"dataRepresentation")])
+        ? [[puppet dataRepresentation] length]
+        : 0;
 
-    // If a dataRepresentation-backed avatar loaded normally, keep the original renderer.
     id origRenderer = orig_createNewRendererForPuppet ? orig_createNewRendererForPuppet(self, _cmd, puppet) : nil;
     SEL getAvatarSel = NSSelectorFromString(@"avatar");
-    if (origRenderer && [origRenderer respondsToSelector:getAvatarSel] && [origRenderer avatar]) {
+    id origAvatar = (origRenderer && [origRenderer respondsToSelector:getAvatarSel]) ? [origRenderer avatar] : nil;
+
+    if (origAvatar) {
+        cmf_diag([NSString stringWithFormat:@"create id=%@ data=%lu origAv=%@", effectID, (unsigned long)dataLen, NSStringFromClass([origAvatar class])]);
         return origRenderer;
     }
 
     id animoji = cmf_loadBuiltinAnimoji(effectID);
     if (!animoji) {
+        cmf_diag([NSString stringWithFormat:@"create id=%@ data=%lu origAv=nil animoji=NIL", effectID, (unsigned long)dataLen]);
         return origRenderer;
     }
 
-    // Build a fresh AVTRenderer in the exact order Clips expects:
-    // renderer -> setAvatar: -> setFaceTracker: -> setEnableDepthMask:withFlippedDepth:
     Class rendererCls = NSClassFromString(@"AVTRenderer");
     Class trackerCls = NSClassFromString(@"AVTFaceTracker");
     SEL rendererSel = NSSelectorFromString(@"renderer");
@@ -134,16 +276,16 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
             if ([freshRenderer respondsToSelector:setDepthSel]) {
                 [freshRenderer setEnableDepthMask:YES withFlippedDepth:YES];
             }
-            os_log_info(cmf_log(), "Built fresh AVTRenderer for effectID=%{public}@", effectID);
+            id checkAv = ([freshRenderer respondsToSelector:getAvatarSel]) ? [freshRenderer avatar] : nil;
+            cmf_diag([NSString stringWithFormat:@"NEW id=%@ av=%@ set=%@", effectID, NSStringFromClass([animoji class]), checkAv ? @"OK" : @"NIL"]);
             return freshRenderer;
         }
     }
 
-    // Fallback: attach directly to the original renderer.
     if (origRenderer && [origRenderer respondsToSelector:setAvatarSel]) {
         [origRenderer setAvatar:animoji];
-        os_log_info(cmf_log(), "Fallback: attached AVTAnimoji to existing renderer for effectID=%{public}@", effectID);
     }
+    cmf_diag([NSString stringWithFormat:@"FALLBACK id=%@ av=%@ orig=%@", effectID, NSStringFromClass([animoji class]), origRenderer ? @"OK" : @"NIL"]);
     return origRenderer;
 }
 
@@ -161,7 +303,6 @@ static BOOL cmf_replaceClassMethod(const char *className, const char *selName, I
         return NO;
     }
     method_setImplementation(m, newImp);
-    os_log_info(cmf_log(), "Hooked +[%{public}s %{public}s]", className, selName);
     return YES;
 }
 
@@ -180,40 +321,40 @@ static BOOL cmf_replaceInstanceMethod(const char *className, const char *selName
     if (origOut) {
         *origOut = prev;
     }
-    os_log_info(cmf_log(), "Hooked -[%{public}s %{public}s]", className, selName);
     return YES;
 }
 
 __attribute__((constructor))
 static void ClipsMemojiFixInit(void) {
-    // Ensure private frameworks are loaded before looking up classes
     [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/AvatarKit.framework"] load];
     [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/AvatarPersistence.framework"] load];
     [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/AvatarUI.framework"] load];
 
-    os_log_info(cmf_log(), "ClipsMemojiFix loaded");
+    NSMutableArray<NSString *> *miss = [NSMutableArray array];
+    int ok = 0;
 
-    // 1. Disable CloudKit mirroring for AvatarPersistence
-    cmf_replaceClassMethod("AVTCoreDataCloudKitMirroringConfiguration",
-                           "cloudKitMirroringEnabled",
-                           (IMP)cmf_cloudKitMirroringEnabled);
+    if (cmf_replaceClassMethod("AVTCoreDataCloudKitMirroringConfiguration", "cloudKitMirroringEnabled", (IMP)cmf_cloudKitMirroringEnabled)) ok++; else [miss addObject:@"ck"];
+    if (cmf_replaceClassMethod("AVTCoreDataPersistentStoreConfiguration", "remoteConfigurationWithDaemonClient:environment:", (IMP)cmf_localConfiguration)) ok++; else [miss addObject:@"cfg"];
+    if (cmf_replaceClassMethod("AVTArchiverBasedStoreBackend", "storeLocationForDomainIdentifier:environment:", (IMP)cmf_storeLocationClass)) ok++; else [miss addObject:@"locC"];
+    if (cmf_replaceInstanceMethod("AVTUIEnvironment", "storeLocation", (IMP)cmf_storeLocationInstance, NULL)) ok++; else [miss addObject:@"locI"];
+    if (cmf_replaceInstanceMethod("AVTUIEnvironment", "imageStoreLocation", (IMP)cmf_storeLocationInstance, NULL)) ok++; else [miss addObject:@"imgL"];
+    if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "createNewRendererForPuppet:", (IMP)cmf_createNewRendererForPuppet, (IMP *)&orig_createNewRendererForPuppet)) ok++; else [miss addObject:@"ren"];
 
-    // 2. Replace remote XPC avatard store with local sandbox CoreData store
-    //    (prevents the 10-second NSXPCStore sleep() freeze & 0x8BADF00D watchdog crash)
-    cmf_replaceClassMethod("AVTCoreDataPersistentStoreConfiguration",
-                           "remoteConfigurationWithDaemonClient:environment:",
-                           (IMP)cmf_localConfiguration);
+    Class animojiCls = NSClassFromString(@"AVTAnimoji");
+    NSString *namesInfo = @"noClass";
+    if (animojiCls && [animojiCls respondsToSelector:NSSelectorFromString(@"animojiNames")]) {
+        NSArray *names = [animojiCls animojiNames];
+        NSArray *sample = (names.count > 3) ? [names subarrayWithRange:NSMakeRange(0, 3)] : names;
+        namesInfo = [NSString stringWithFormat:@"%lu(%@)", (unsigned long)names.count, [sample componentsJoinedByString:@","]];
+    } else if (animojiCls) {
+        namesInfo = @"noSel";
+    }
 
-    // 3. Redirect store locations to Documents/MemojiStore inside the app sandbox
-    cmf_replaceClassMethod("AVTArchiverBasedStoreBackend",
-                           "storeLocationForDomainIdentifier:environment:",
-                           (IMP)cmf_storeLocationClass);
-    cmf_replaceInstanceMethod("AVTUIEnvironment", "storeLocation", (IMP)cmf_storeLocationInstance, NULL);
-    cmf_replaceInstanceMethod("AVTUIEnvironment", "imageStoreLocation", (IMP)cmf_storeLocationInstance, NULL);
+    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/6 miss=[%@] names=%@",
+              ok, [miss componentsJoinedByString:@","], namesInfo]);
 
-    // 4. Fallback inside Clips's renderer to load built-in Animojis directly via +[AVTAnimoji animojiNamed:]
-    cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer",
-                              "createNewRendererForPuppet:",
-                              (IMP)cmf_createNewRendererForPuppet,
-                              (IMP *)&orig_createNewRendererForPuppet);
+    // Retry showing the banner once UIKit finishes creating the window
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        cmf_updateBannerOnMain();
+    });
 }
