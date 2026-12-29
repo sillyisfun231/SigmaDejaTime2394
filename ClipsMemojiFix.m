@@ -23,6 +23,13 @@ typedef struct {
     double height;
 } CMFSize;
 
+typedef float __attribute__((ext_vector_type(3))) CMFSimd3;
+typedef struct {
+    float x;
+    float y;
+    float z;
+} CMFVec3;
+
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
 + (id)defaultEnvironment;
@@ -82,7 +89,7 @@ typedef struct {
 @end
 
 static BOOL gDisableDepthMask = NO;
-static int gFixMode = 0; // 0=base, 1=arMode=NO+_cek, 2=arMode=NO+skipHeadPose, 3=arMode=NO+CEK+noPose+VFXFlush
+static int gFixMode = 0; // 0=base, 1=arNO+noFL, 2=arYES+noFL, 3=arNO+noFL+_cek, 4=arNO+noFL+centerNode, 5=Fix4+renderWithVP
 static BOOL gPendingFixApply = NO;
 static int gTraceNextFrames = 0;
 static __weak id gLastRenderer = nil;
@@ -188,7 +195,7 @@ static void cmf_diag(NSString *msg);
 }
 
 - (void)handleFixTap:(id)sender {
-    gFixMode = (gFixMode + 1) % 4;
+    gFixMode = (gFixMode + 1) % 6;
     if (gFixMode == 0) {
         gDisableDepthMask = !gDisableDepthMask;
     }
@@ -476,11 +483,134 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     return origRenderer;
 }
 
+static double cmf_readNumberProp(id obj, const char *selName) {
+    if (!obj) return -999.0;
+    SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+    Method m = class_getInstanceMethod([obj class], sel);
+    if (!m) return -999.0;
+    const char *enc = method_getTypeEncoding(m);
+    if (enc && enc[0] == 'f') {
+        return (double)((float (*)(id, SEL))objc_msgSend)(obj, sel);
+    }
+    return ((double (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static void cmf_writeNumberProp(id obj, const char *selName, double val) {
+    if (!obj) return;
+    SEL sel = NSSelectorFromString([NSString stringWithUTF8String:selName]);
+    Method m = class_getInstanceMethod([obj class], sel);
+    if (!m) return;
+    const char *enc = method_getTypeEncoding(m);
+    // e.g. v20@0:8f16 vs v24@0:8d16
+    if (enc && strchr(enc, 'f') && !strchr(enc, 'd')) {
+        ((void (*)(id, SEL, float))objc_msgSend)(obj, sel, (float)val);
+    } else {
+        ((void (*)(id, SEL, double))objc_msgSend)(obj, sel, val);
+    }
+}
+
+static IMP orig_setFocalLength = NULL;
+static BOOL gSetFLLockedFloat = NO;
+static BOOL gSetFLChecked = NO;
+static NSMutableDictionary<NSString *, NSDictionary *> *gSavedCamProps = nil;
+
+static void cmf_saveCameraDefaults(id cam) {
+    if (!cam) return;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ gSavedCamProps = [NSMutableDictionary dictionary]; });
+    NSString *key = [NSString stringWithFormat:@"%p", cam];
+    @synchronized (gSavedCamProps) {
+        if (!gSavedCamProps[key]) {
+            double fl = cmf_readNumberProp(cam, "focalLength");
+            double fov = cmf_readNumberProp(cam, "fieldOfView");
+            double sh = cmf_readNumberProp(cam, "sensorHeight");
+            double zn = cmf_readNumberProp(cam, "zNear");
+            double zf = cmf_readNumberProp(cam, "zFar");
+            gSavedCamProps[key] = @{ @"fl": @(fl), @"fov": @(fov) };
+            cmf_diag([NSString stringWithFormat:@"CAM_DEF %@ fl=%.4f fov=%.4f sh=%.4f zN=%.4f zF=%.2f",
+                      [cam description], fl, fov, sh, zn, zf]);
+        }
+    }
+}
+
+static void cmf_restoreCameraDefaults(id cam) {
+    if (!cam || !gSavedCamProps) return;
+    NSDictionary *saved = nil;
+    @synchronized (gSavedCamProps) {
+        saved = gSavedCamProps[[NSString stringWithFormat:@"%p", cam]];
+    }
+    if (!saved) return;
+    if (orig_setFocalLength && saved[@"fl"]) {
+        double fl = [saved[@"fl"] doubleValue];
+        if (gSetFLLockedFloat) ((void (*)(id, SEL, float))orig_setFocalLength)(cam, NSSelectorFromString(@"setFocalLength:"), (float)fl);
+        else ((void (*)(id, SEL, double))orig_setFocalLength)(cam, NSSelectorFromString(@"setFocalLength:"), fl);
+    }
+    if (saved[@"fov"]) {
+        cmf_writeNumberProp(cam, "setFieldOfView:", [saved[@"fov"] doubleValue]);
+    }
+}
+
+static void cmf_centerRootJoint(id renderer) {
+    if (!renderer) return;
+    id av = [renderer respondsToSelector:@selector(avatar)] ? [renderer avatar] : nil;
+    id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+    if (!avN || ![avN respondsToSelector:@selector(childNodes)]) return;
+    for (id ch in [avN childNodes]) {
+        if ([[ch description] containsString:@"'skeleton'"] && [ch respondsToSelector:@selector(childNodes)]) {
+            for (id jnt in [ch childNodes]) {
+                SEL simdSel = NSSelectorFromString(@"setSimdPosition:");
+                if ([jnt respondsToSelector:simdSel]) {
+                    CMFSimd3 p = { 0.0f, 10.0f, 0.0f };
+                    ((void (*)(id, SEL, CMFSimd3))objc_msgSend)(jnt, simdSel, p);
+                } else {
+                    SEL posSel = NSSelectorFromString(@"setPosition:");
+                    Method pm = class_getInstanceMethod([jnt class], posSel);
+                    const char *penc = pm ? method_getTypeEncoding(pm) : "";
+                    if (penc && strstr(penc, "fff")) {
+                        CMFVec3 p = { 0.0f, 10.0f, 0.0f };
+                        ((void (*)(id, SEL, CMFVec3))objc_msgSend)(jnt, posSel, p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void cmf_setFocalLength_d(id self, SEL _cmd, double val) {
+    cmf_saveCameraDefaults(self);
+    static int flLogs = 0;
+    if (flLogs < 6) {
+        flLogs++;
+        cmf_diag([NSString stringWithFormat:@"setFL(d) %.4f mode=%d on %@", val, gFixMode, [self description]]);
+    }
+    if (gFixMode != 0) return;
+    if (orig_setFocalLength) ((void (*)(id, SEL, double))orig_setFocalLength)(self, _cmd, val);
+}
+
+static void cmf_setFocalLength_f(id self, SEL _cmd, float val) {
+    cmf_saveCameraDefaults(self);
+    static int flLogs = 0;
+    if (flLogs < 6) {
+        flLogs++;
+        cmf_diag([NSString stringWithFormat:@"setFL(f) %.4f mode=%d on %@", val, gFixMode, [self description]]);
+    }
+    if (gFixMode != 0) return;
+    if (orig_setFocalLength) ((void (*)(id, SEL, float))orig_setFocalLength)(self, _cmd, val);
+}
+
+static double (*orig_focalLengthForFrame)(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) = NULL;
+static double cmf_focalLengthForFrame(id self, SEL _cmd, id frame, CMFSize size, NSInteger ifOri) {
+    double fl = orig_focalLengthForFrame ? orig_focalLengthForFrame(self, _cmd, frame, size, ifOri) : 26.0;
+    static int logs = 0;
+    if (logs < 4) {
+        logs++;
+        cmf_diag([NSString stringWithFormat:@"JFX_fl=%.4f size=(%.0f,%.0f)", fl, size.width, size.height]);
+    }
+    return fl;
+}
+
 static void (*orig_applyHeadPose)(id self, SEL _cmd, id trackingInfo, BOOL gaze, id pov) = NULL;
 static void cmf_applyHeadPose(id self, SEL _cmd, id trackingInfo, BOOL gaze, id pov) {
-    if (gFixMode == 2 || gFixMode == 3) {
-        return; // Keep avatar at default origin in front of 'camera' while blendShapes still animate face!
-    }
     if (orig_applyHeadPose) {
         orig_applyHeadPose(self, _cmd, trackingInfo, gaze, pov);
     }
@@ -623,64 +753,77 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
 
     if (!dumpedWorld && cur >= 2) {
         dumpedWorld = YES;
-        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
-        id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+        Class camCls = NSClassFromString(@"VFXCamera");
+        if (camCls && !gSetFLChecked) {
+            gSetFLChecked = YES;
+            Method mfl = class_getInstanceMethod(camCls, NSSelectorFromString(@"setFocalLength:"));
+            const char *enc = mfl ? method_getTypeEncoding(mfl) : "";
+            cmf_diag([NSString stringWithFormat:@"VFXCamera setFL enc=%s", enc ? enc : "nil"]);
+        }
         id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
-        cmf_diag([NSString stringWithFormat:@"INIT avN=%@ pov=%@", avN ? [avN description] : @"nil", pov ? [pov description] : @"nil"]);
-
-        Class cls = [self class];
-        Method m1 = class_getInstanceMethod(cls, NSSelectorFromString(@"updateProjectionMatrixForARModeIfNeeded:"));
-        Method m2 = class_getInstanceMethod(cls, NSSelectorFromString(@"setFramingModeForcingPointOfViewUpdate:"));
-        Method m3 = class_getInstanceMethod(cls, NSSelectorFromString(@"faceTrackerDidUpdate:withARFrame:"));
-        cmf_diag([NSString stringWithFormat:@"SIG proj=%s frame=%s ft=%s",
-                  m1 ? method_getTypeEncoding(m1) : "-",
-                  m2 ? method_getTypeEncoding(m2) : "-",
-                  m3 ? method_getTypeEncoding(m3) : "-"]);
+        SEL camSel = NSSelectorFromString(@"camera");
+        id cam = (pov && [pov respondsToSelector:camSel]) ? ((id (*)(id, SEL))objc_msgSend)(pov, camSel) : nil;
+        if (cam) {
+            cmf_diag([NSString stringWithFormat:@"CAM_NOW fl=%.4f fov=%.4f sh=%.4f zN=%.4f zF=%.2f",
+                      cmf_readNumberProp(cam, "focalLength"),
+                      cmf_readNumberProp(cam, "fieldOfView"),
+                      cmf_readNumberProp(cam, "sensorHeight"),
+                      cmf_readNumberProp(cam, "zNear"),
+                      cmf_readNumberProp(cam, "zFar")]);
+        }
     }
 
     if (gPendingFixApply) {
         gPendingFixApply = NO;
-        if (gFixMode == 1 || gFixMode == 2 || gFixMode == 3) {
+        id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
+        SEL camSel = NSSelectorFromString(@"camera");
+        id cam = (pov && [pov respondsToSelector:camSel]) ? ((id (*)(id, SEL))objc_msgSend)(pov, camSel) : nil;
+        cmf_restoreCameraDefaults(cam);
+
+        if (gFixMode == 1 || gFixMode == 3 || gFixMode == 4 || gFixMode == 5) {
             if ([self respondsToSelector:@selector(_implementCEKWorkaroundIfNeeded)]) {
                 [self _implementCEKWorkaroundIfNeeded];
-            }
-            if ((gFixMode == 2 || gFixMode == 3) && gLastEffectID.length > 0) {
-                Class animojiCls = NSClassFromString(@"AVTAnimoji");
-                if (animojiCls && [animojiCls respondsToSelector:@selector(animojiNamed:)]) {
-                    id av = [animojiCls animojiNamed:gLastEffectID];
-                    if (av && [self respondsToSelector:@selector(setAvatar:)]) {
-                        [self setAvatar:av];
-                    }
-                }
             }
             if ([self respondsToSelector:@selector(setArMode:)]) {
                 [self setArMode:NO];
             }
-        } else if (gFixMode == 0) {
+        } else if (gFixMode == 2 || gFixMode == 0) {
             if ([self respondsToSelector:@selector(setArMode:)]) [self setArMode:YES];
             if ([self respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
                 [self setEnableDepthMask:!gDisableDepthMask withFlippedDepth:!gDisableDepthMask];
             }
         }
+
+        pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
+        cam = (pov && [pov respondsToSelector:camSel]) ? ((id (*)(id, SEL))objc_msgSend)(pov, camSel) : nil;
+        cmf_restoreCameraDefaults(cam);
+    }
+
+    if (gFixMode == 4 || gFixMode == 5) {
+        cmf_centerRootJoint(self);
     }
 
     if (gTraceNextFrames > 0) {
         gTraceNextFrames--;
-        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
-        id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
         id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
-        cmf_diag([NSString stringWithFormat:@"DRAW#%d t=%.3f f=%d pov=%@\n%@", cur, time, gFixMode,
-                  pov ? [pov description] : @"nil", cmf_nodeSummary(avN)]);
+        SEL camSel = NSSelectorFromString(@"camera");
+        id cam = (pov && [pov respondsToSelector:camSel]) ? ((id (*)(id, SEL))objc_msgSend)(pov, camSel) : nil;
+        cmf_diag([NSString stringWithFormat:@"DRAW#%d f=%d pov=%@ fl=%.3f fov=%.3f", cur, gFixMode,
+                  pov ? [pov description] : @"nil",
+                  cmf_readNumberProp(cam, "focalLength"),
+                  cmf_readNumberProp(cam, "fieldOfView")]);
     }
 
-    if (gFixMode == 1 || gFixMode == 2 || gFixMode == 3) {
+    if (gFixMode == 3 || gFixMode == 5) {
         Class vfxTx = NSClassFromString(@"VFXTransaction");
-        if (gFixMode == 3) {
-            if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
-            if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
+        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if (gFixMode == 5 && [self respondsToSelector:@selector(renderWithViewport:commandBuffer:passDescriptor:)]) {
+            [self renderWithViewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
+            return;
         }
         if ([self respondsToSelector:@selector(_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:)]) {
-            [self _cek_renderAtTime:time enableAntialiasing:(gFixMode == 3 ? NO : YES) viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
+            [self _cek_renderAtTime:time enableAntialiasing:NO viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
             return;
         }
     }
@@ -731,8 +874,24 @@ static void ClipsMemojiFixInit(void) {
     if (cmf_replaceInstanceMethod("AVTRenderer", "setEnableDepthMask:withFlippedDepth:", (IMP)cmf_setEnableDepthMask, (IMP *)&orig_setEnableDepthMask)) ok++; else [miss addObject:@"dm"];
     if (cmf_replaceInstanceMethod("AVTRenderer", "renderAtTime:viewport:commandBuffer:passDescriptor:", (IMP)cmf_renderAtTime, (IMP *)&orig_renderAtTime)) ok++; else [miss addObject:@"scn"];
     if (cmf_replaceInstanceMethod("AVTAvatar", "applyHeadPoseWithTrackingInfo:gazeCorrection:pointOfView:", (IMP)cmf_applyHeadPose, (IMP *)&orig_applyHeadPose)) ok++; else [miss addObject:@"hp"];
+    if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "JFX_focalLengthForFrame:workingSize:interfaceOrientation:", (IMP)cmf_focalLengthForFrame, (IMP *)&orig_focalLengthForFrame)) ok++; else [miss addObject:@"jfl"];
 
-    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/11 miss=[%@]", ok, [miss componentsJoinedByString:@","]]);
+    Class vfxCamCls = NSClassFromString(@"VFXCamera");
+    if (vfxCamCls) {
+        Method mfl = class_getInstanceMethod(vfxCamCls, NSSelectorFromString(@"setFocalLength:"));
+        const char *enc = mfl ? method_getTypeEncoding(mfl) : "";
+        if (enc && strchr(enc, 'f') && !strchr(enc, 'd')) {
+            gSetFLLockedFloat = YES;
+            if (cmf_replaceInstanceMethod("VFXCamera", "setFocalLength:", (IMP)cmf_setFocalLength_f, &orig_setFocalLength)) ok++; else [miss addObject:@"fl"];
+        } else {
+            gSetFLLockedFloat = NO;
+            if (cmf_replaceInstanceMethod("VFXCamera", "setFocalLength:", (IMP)cmf_setFocalLength_d, &orig_setFocalLength)) ok++; else [miss addObject:@"fl"];
+        }
+    } else {
+        [miss addObject:@"vfxCam"];
+    }
+
+    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/13 miss=[%@]", ok, [miss componentsJoinedByString:@","]]);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         cmf_updateBannerOnMain();
