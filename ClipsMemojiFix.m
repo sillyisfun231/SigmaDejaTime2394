@@ -32,6 +32,18 @@ typedef struct {
 - (void)setAvatar:(id)avatar;
 - (void)setFaceTracker:(id)faceTracker;
 - (void)setEnableDepthMask:(BOOL)enable withFlippedDepth:(BOOL)flipped;
+- (id)scene;
+- (id)rootNode;
+- (NSArray *)childNodes;
+- (id)avatarNode;
+- (id)pointOfView;
+- (NSUInteger)avt_antialiasingMode;
+- (void)setAvt_antialiasingMode:(NSUInteger)mode;
+- (id)depthAttachment;
+- (id)texture;
+- (NSUInteger)status;
+- (NSError *)error;
+- (void)addCompletedHandler:(void (^)(id))block;
 @end
 
 static BOOL gDisableDepthMask = NO;
@@ -492,6 +504,53 @@ static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id fr
     orig_renderAnimoji(self, _cmd, renderer, pts, frame, depthData, wrapped);
 }
 
+static void (*orig_renderAtTime)(id self, SEL _cmd, double time, CMFRect viewport, id cmdBuf, id passDesc) = NULL;
+static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, id cmdBuf, id passDesc) {
+    Class avtCls = NSClassFromString(@"AVTRenderer");
+    if (avtCls && ![self isKindOfClass:avtCls]) {
+        if (orig_renderAtTime) orig_renderAtTime(self, _cmd, time, viewport, cmdBuf, passDesc);
+        return;
+    }
+    static int rCount = 0;
+    static CFAbsoluteTime lastLog = 0;
+    rCount++;
+    int cur = rCount;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL shouldLog = (cur <= 2) || ((now - lastLog) > 3.0);
+    if (shouldLog) lastLog = now;
+
+    if (shouldLog && cmdBuf && [cmdBuf respondsToSelector:@selector(addCompletedHandler:)]) {
+        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
+        id avNode = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+        id scene = [self respondsToSelector:@selector(scene)] ? [self scene] : nil;
+        id root = (scene && [scene respondsToSelector:@selector(rootNode)]) ? [scene rootNode] : nil;
+        NSUInteger children = (root && [root respondsToSelector:@selector(childNodes)]) ? [[root childNodes] count] : 0;
+        id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
+        NSUInteger aa = [self respondsToSelector:@selector(avt_antialiasingMode)] ? [self avt_antialiasingMode] : 99;
+        id depthAtt = (passDesc && [passDesc respondsToSelector:@selector(depthAttachment)]) ? [passDesc depthAttachment] : nil;
+        id depthTex = (depthAtt && [depthAtt respondsToSelector:@selector(texture)]) ? [depthAtt texture] : nil;
+
+        NSString *preMsg = [NSString stringWithFormat:@"scn#%d t=%.2f vp=(%.0f,%.0f) aa=%lu dTex=%@ kids=%lu avN=%@ pov=%@",
+                            cur, time, viewport.width, viewport.height, (unsigned long)aa,
+                            depthTex ? @"Y" : @"N", (unsigned long)children,
+                            avNode ? [avNode description] : @"nil",
+                            pov ? [pov description] : @"nil"];
+        cmf_diag(preMsg);
+
+        [cmdBuf addCompletedHandler:^(id buf) {
+            NSUInteger st = [buf respondsToSelector:@selector(status)] ? [buf status] : 0;
+            NSError *err = [buf respondsToSelector:@selector(error)] ? [buf error] : nil;
+            if (err || st != 4 || cur <= 2) {
+                cmf_diag([NSString stringWithFormat:@"mtl#%d st=%lu err=%@", cur, (unsigned long)st, err ? err.localizedDescription : @"none"]);
+            }
+        }];
+    }
+
+    if (orig_renderAtTime) {
+        orig_renderAtTime(self, _cmd, time, viewport, cmdBuf, passDesc);
+    }
+}
+
 #pragma mark - Helpers
 
 static BOOL cmf_replaceClassMethod(const char *className, const char *selName, IMP newImp) {
@@ -531,12 +590,13 @@ static void ClipsMemojiFixInit(void) {
     if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "setupHeadPoseAndBlendShapesForFrame:forRenderer:captureOrientation:interfaceOrientation:isInitialSetup:", (IMP)cmf_setupHeadPose, (IMP *)&orig_setupHeadPose)) ok++; else [miss addObject:@"pose"];
     if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "renderAnimoji:withPresentationTime:frame:depthData:completionBlock:", (IMP)cmf_renderAnimoji, (IMP *)&orig_renderAnimoji)) ok++; else [miss addObject:@"rnd"];
     if (cmf_replaceInstanceMethod("AVTRenderer", "setEnableDepthMask:withFlippedDepth:", (IMP)cmf_setEnableDepthMask, (IMP *)&orig_setEnableDepthMask)) ok++; else [miss addObject:@"dm"];
+    if (cmf_replaceInstanceMethod("AVTRenderer", "renderAtTime:viewport:commandBuffer:passDescriptor:", (IMP)cmf_renderAtTime, (IMP *)&orig_renderAtTime)) ok++; else [miss addObject:@"scn"];
 
     typedef uint64_t (*FnVer)(void);
     FnVer pVer = (FnVer)dlsym(RTLD_DEFAULT, "AVTAvatarKitVersionNumber");
     uint64_t ver = pVer ? pVer() : 0;
 
-    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/9 miss=[%@] avkVer=%llu",
+    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/10 miss=[%@] avkVer=%llu",
               ok, [miss componentsJoinedByString:@","], (unsigned long long)ver]);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
