@@ -19,6 +19,11 @@ typedef struct {
     int64_t epoch;
 } CMFTime;
 
+typedef struct {
+    double width;
+    double height;
+} CMFSize;
+
 // Safe dynamic declarations for Apple private frameworks
 @interface NSObject (ClipsMemojiFixPrivate)
 + (id)localConfigurationWithStoreLocation:(id)location environment:(id)environment;
@@ -26,6 +31,7 @@ typedef struct {
 + (id)animojiNamed:(NSString *)name;
 + (NSArray *)animojiNames;
 + (id)renderer;
++ (void)flush;
 - (NSString *)effectID;
 - (NSData *)dataRepresentation;
 - (id)avatar;
@@ -33,15 +39,24 @@ typedef struct {
 - (void)setFaceTracker:(id)faceTracker;
 - (void)setEnableDepthMask:(BOOL)enable withFlippedDepth:(BOOL)flipped;
 - (id)scene;
+- (id)world;
 - (id)rootNode;
 - (id)parentNode;
 - (NSArray *)childNodes;
 - (id)avatarNode;
 - (id)pointOfView;
 - (BOOL)isHidden;
-- (double)opacity;
+- (BOOL)hasRenderableObjects;
+- (BOOL)arMode;
+- (BOOL)isWarmingUp;
+- (NSUInteger)renderMode;
 - (NSUInteger)avt_antialiasingMode;
 - (void)setAvt_antialiasingMode:(NSUInteger)mode;
+- (void)updateAtTime:(double)time;
+- (id)snapshotWithSize:(CMFSize)size;
+- (void)renderWithViewport:(CMFRect)viewport commandBuffer:(id)cmdBuf passDescriptor:(id)passDesc;
+- (void)_cek_renderAtTime:(double)time enableAntialiasing:(BOOL)aa viewport:(CMFRect)viewport commandBuffer:(id)cmdBuf passDescriptor:(id)passDesc;
+- (void)_implementCEKWorkaroundIfNeeded;
 - (id)depthAttachment;
 - (id)texture;
 - (NSUInteger)status;
@@ -50,6 +65,7 @@ typedef struct {
 @end
 
 static BOOL gDisableDepthMask = NO;
+static int gRenderTryMode = 0; // 0=orig, 1=VFX+renderWithViewport, 2=VFX+AA0+orig, 3=VFX+_cek
 static __weak id gLastRenderer = nil;
 
 static os_log_t cmf_log(void) {
@@ -152,13 +168,15 @@ static void cmf_diag(NSString *msg);
 }
 
 - (void)handleDepthTap:(id)sender {
-    gDisableDepthMask = !gDisableDepthMask;
-    id r = gLastRenderer;
-    if (r && [r respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
-        [r setEnableDepthMask:!gDisableDepthMask withFlippedDepth:!gDisableDepthMask];
+    gRenderTryMode = (gRenderTryMode + 1) % 4;
+    if (gRenderTryMode == 0) {
+        gDisableDepthMask = !gDisableDepthMask;
+        id r = gLastRenderer;
+        if (r && [r respondsToSelector:@selector(setEnableDepthMask:withFlippedDepth:)]) {
+            [r setEnableDepthMask:!gDisableDepthMask withFlippedDepth:!gDisableDepthMask];
+        }
     }
-    cmf_diag([NSString stringWithFormat:@"TOGGLED depthMask=%@ (applied=%@)",
-              gDisableDepthMask ? @"OFF" : @"ON", r ? @"YES" : @"noRenderer"]);
+    cmf_diag([NSString stringWithFormat:@"MODE Try=%d dm=%@", gRenderTryMode, gDisableDepthMask ? @"OFF" : @"ON"]);
 }
 @end
 
@@ -259,7 +277,7 @@ static void cmf_updateBannerOnMain(void) {
     ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"bringSubviewToFront:"), label);
 
     if (btn) {
-        NSString *btnText = [NSString stringWithFormat:@"Depth:\n%@", gDisableDepthMask ? @"OFF" : @"ON"];
+        NSString *btnText = [NSString stringWithFormat:@"Try:%d\nDM:%@", gRenderTryMode, gDisableDepthMask ? @"OFF" : @"ON"];
         ((void (*)(id, SEL, id))objc_msgSend)(btn, NSSelectorFromString(@"setText:"), btnText);
         ((void (*)(id, SEL, id))objc_msgSend)(window, NSSelectorFromString(@"bringSubviewToFront:"), btn);
     }
@@ -507,33 +525,23 @@ static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id fr
     orig_renderAnimoji(self, _cmd, renderer, pts, frame, depthData, wrapped);
 }
 
-static NSString *cmf_dumpRendererMeta(id renderer) {
-    if (!renderer) return @"nil";
-    Class c = [renderer class];
-    NSMutableArray *chain = [NSMutableArray array];
-    NSMutableArray *meths = [NSMutableArray array];
-    while (c && c != [NSObject class]) {
-        [chain addObject:NSStringFromClass(c)];
-        unsigned int cnt = 0;
-        Method *ml = class_copyMethodList(c, &cnt);
-        for (unsigned int i = 0; i < cnt; i++) {
-            NSString *name = NSStringFromSelector(method_getName(ml[i]));
-            NSString *lc = name.lowercaseString;
-            if ([lc containsString:@"render"] || [lc containsString:@"snapshot"] ||
-                [lc containsString:@"world"] || [lc containsString:@"scene"] ||
-                [lc containsString:@"update"] || [lc containsString:@"encode"] ||
-                [lc containsString:@"depth"] || [lc containsString:@"avatar"] ||
-                [lc containsString:@"ar"] || [lc containsString:@"flush"]) {
-                [meths addObject:[NSString stringWithFormat:@"%@:%@", NSStringFromClass(c), name]];
-            }
-        }
-        if (ml) free(ml);
-        c = class_getSuperclass(c);
+static double cmf_readOpacity(id node) {
+    if (!node) return -1.0;
+    SEL sel = NSSelectorFromString(@"opacity");
+    Method m = class_getInstanceMethod([node class], sel);
+    if (!m) return -1.0;
+    const char *enc = method_getTypeEncoding(m);
+    if (enc && enc[0] == 'f') {
+        return (double)((float (*)(id, SEL))objc_msgSend)(node, sel);
     }
-    return [NSString stringWithFormat:@"chain=[%@] meths(%lu)=[%@]",
-            [chain componentsJoinedByString:@"->"],
-            (unsigned long)meths.count,
-            [meths componentsJoinedByString:@", "]];
+    return ((double (*)(id, SEL))objc_msgSend)(node, sel);
+}
+
+static NSString *cmf_enc(Class cls, const char *selName) {
+    Method m = class_getInstanceMethod(cls, NSSelectorFromString([NSString stringWithUTF8String:selName]));
+    if (!m) return @"missing";
+    const char *e = method_getTypeEncoding(m);
+    return e ? [NSString stringWithUTF8String:e] : @"?";
 }
 
 static void (*orig_renderAtTime)(id self, SEL _cmd, double time, CMFRect viewport, id cmdBuf, id passDesc) = NULL;
@@ -554,38 +562,29 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
 
     if (!dumpedMeta) {
         dumpedMeta = YES;
-        cmf_diag(cmf_dumpRendererMeta(self));
         Class vfxTx = NSClassFromString(@"VFXTransaction");
-        cmf_diag([NSString stringWithFormat:@"VFXTransaction=%@", vfxTx ? @"YES" : @"NO"]);
+        BOOL hasRen = [self respondsToSelector:@selector(hasRenderableObjects)] ? [self hasRenderableObjects] : NO;
+        BOOL arM = [self respondsToSelector:@selector(arMode)] ? [self arMode] : NO;
+        BOOL warm = [self respondsToSelector:@selector(isWarmingUp)] ? [self isWarmingUp] : NO;
+        NSUInteger rMode = [self respondsToSelector:@selector(renderMode)] ? [self renderMode] : 99;
+        id world = [self respondsToSelector:@selector(world)] ? [self world] : nil;
+
+        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
+        id avNode = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+        double avOp = cmf_readOpacity(avNode);
+
+        NSString *encOrig = cmf_enc([self class], "renderAtTime:viewport:commandBuffer:passDescriptor:");
+        NSString *encCek = cmf_enc([self class], "_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:");
+        NSString *encVfx = cmf_enc([self class], "renderWithViewport:commandBuffer:passDescriptor:");
+
+        cmf_diag([NSString stringWithFormat:@"VFX world=%@ hasRen=%d ar=%d warm=%d rMode=%lu op=%.2f vfxFlush=%d",
+                  world ? NSStringFromClass([world class]) : @"nil",
+                  hasRen ? 1 : 0, arM ? 1 : 0, warm ? 1 : 0, (unsigned long)rMode, avOp,
+                  (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) ? 1 : 0]);
+        cmf_diag([NSString stringWithFormat:@"ENC orig=%@ cek=%@ vfx=%@", encOrig, encCek, encVfx]);
     }
 
     if (shouldLog && cmdBuf && [cmdBuf respondsToSelector:@selector(addCompletedHandler:)]) {
-        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
-        id avNode = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
-        id avParent = (avNode && [avNode respondsToSelector:@selector(parentNode)]) ? [avNode parentNode] : nil;
-        BOOL avHid = (avNode && [avNode respondsToSelector:@selector(isHidden)]) ? [avNode isHidden] : NO;
-        double avOp = (avNode && [avNode respondsToSelector:@selector(opacity)]) ? [avNode opacity] : -1.0;
-
-        NSString *kidsDesc = @"";
-        if (avNode && [avNode respondsToSelector:@selector(childNodes)]) {
-            NSMutableArray *ka = [NSMutableArray array];
-            for (id ch in [avNode childNodes]) {
-                BOOL chHid = [ch respondsToSelector:@selector(isHidden)] ? [ch isHidden] : NO;
-                [ka addObject:[NSString stringWithFormat:@"%@(%d)", [ch description], chHid ? 1 : 0]];
-            }
-            kidsDesc = [ka componentsJoinedByString:@"; "];
-        }
-
-        id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
-        id povParent = (pov && [pov respondsToSelector:@selector(parentNode)]) ? [pov parentNode] : nil;
-
-        cmf_diag([NSString stringWithFormat:@"scn#%d parent=%@ hid=%d op=%.1f povP=%@ kids=[%@]",
-                  cur,
-                  avParent ? [avParent description] : @"nil",
-                  avHid ? 1 : 0, avOp,
-                  povParent ? [povParent description] : @"nil",
-                  kidsDesc]);
-
         [cmdBuf addCompletedHandler:^(id buf) {
             NSUInteger st = [buf respondsToSelector:@selector(status)] ? [buf status] : 0;
             NSError *err = [buf respondsToSelector:@selector(error)] ? [buf error] : nil;
@@ -593,6 +592,28 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
                 cmf_diag([NSString stringWithFormat:@"mtl#%d st=%lu err=%@", cur, (unsigned long)st, err ? err.localizedDescription : @"none"]);
             }
         }];
+    }
+
+    Class vfxTx = NSClassFromString(@"VFXTransaction");
+    int mode = gRenderTryMode;
+    if (mode == 1) {
+        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
+        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if ([self respondsToSelector:@selector(renderWithViewport:commandBuffer:passDescriptor:)]) {
+            [self renderWithViewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
+            return;
+        }
+    } else if (mode == 2) {
+        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
+        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if ([self respondsToSelector:@selector(setAvt_antialiasingMode:)]) [self setAvt_antialiasingMode:0];
+    } else if (mode == 3) {
+        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
+        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if ([self respondsToSelector:@selector(_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:)]) {
+            [self _cek_renderAtTime:time enableAntialiasing:NO viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
+            return;
+        }
     }
 
     if (orig_renderAtTime) {
