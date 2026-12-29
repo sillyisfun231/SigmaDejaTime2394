@@ -44,6 +44,58 @@ static NSMutableArray<NSString *> *cmf_recentLines(void) {
     return lines;
 }
 
+static NSMutableArray<NSString *> *cmf_allLines(void) {
+    static NSMutableArray<NSString *> *lines;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lines = [NSMutableArray array];
+    });
+    return lines;
+}
+
+static void cmf_updateBannerOnMain(void);
+
+@interface CMFBannerTapTarget : NSObject
+- (void)handleTap:(id)sender;
+@end
+
+@implementation CMFBannerTapTarget
+- (void)handleTap:(id)sender {
+    NSString *full = nil;
+    NSUInteger count = 0;
+    @synchronized (cmf_allLines()) {
+        count = cmf_allLines().count;
+        full = [cmf_allLines() componentsJoinedByString:@"\n"];
+    }
+    Class pbCls = NSClassFromString(@"UIPasteboard");
+    if (pbCls && full) {
+        id pb = ((id (*)(id, SEL))objc_msgSend)(pbCls, NSSelectorFromString(@"generalPasteboard"));
+        if (pb) {
+            ((void (*)(id, SEL, id))objc_msgSend)(pb, NSSelectorFromString(@"setString:"), full);
+        }
+    }
+    @synchronized (cmf_recentLines()) {
+        NSMutableArray<NSString *> *recent = cmf_recentLines();
+        [recent addObject:[NSString stringWithFormat:@"COPIED %lu lines to clipboard", (unsigned long)count]];
+        while (recent.count > 4) {
+            [recent removeObjectAtIndex:0];
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        cmf_updateBannerOnMain();
+    });
+}
+@end
+
+static CMFBannerTapTarget *cmf_tapTarget(void) {
+    static CMFBannerTapTarget *target;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        target = [CMFBannerTapTarget new];
+    });
+    return target;
+}
+
 static NSString *cmf_logPath(void) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     return [docs stringByAppendingPathComponent:@"ClipsMemojiFix.log"];
@@ -101,7 +153,14 @@ static void cmf_updateBannerOnMain(void) {
         ((void (*)(id, SEL, CMFRect))objc_msgSend)(label, NSSelectorFromString(@"setFrame:"), frame);
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(label, NSSelectorFromString(@"setTag:"), kTag);
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(label, NSSelectorFromString(@"setNumberOfLines:"), 5);
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(label, NSSelectorFromString(@"setUserInteractionEnabled:"), NO);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(label, NSSelectorFromString(@"setUserInteractionEnabled:"), YES);
+
+        Class tapCls = NSClassFromString(@"UITapGestureRecognizer");
+        if (tapCls) {
+            id tap = [tapCls new];
+            ((void (*)(id, SEL, id, SEL))objc_msgSend)(tap, NSSelectorFromString(@"addTarget:action:"), cmf_tapTarget(), @selector(handleTap:));
+            ((void (*)(id, SEL, id))objc_msgSend)(label, NSSelectorFromString(@"addGestureRecognizer:"), tap);
+        }
 
         id bg = ((id (*)(id, SEL, double, double))objc_msgSend)(colorCls, NSSelectorFromString(@"colorWithWhite:alpha:"), 0.0, 0.78);
         id fg = ((id (*)(id, SEL))objc_msgSend)(colorCls, NSSelectorFromString(@"whiteColor"));
@@ -137,6 +196,14 @@ static void cmf_updateBannerOnMain(void) {
 static void cmf_diag(NSString *msg) {
     if (!msg) return;
     os_log_info(cmf_log(), "%{public}@", msg);
+
+    @synchronized (cmf_allLines()) {
+        NSMutableArray<NSString *> *all = cmf_allLines();
+        [all addObject:msg];
+        while (all.count > 200) {
+            [all removeObjectAtIndex:0];
+        }
+    }
 
     @synchronized (cmf_recentLines()) {
         NSMutableArray<NSString *> *lines = cmf_recentLines();
@@ -289,6 +356,44 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     return origRenderer;
 }
 
+static BOOL (*orig_setupHeadPose)(id self, SEL _cmd, id frame, id renderer, NSInteger capOri, NSInteger ifOri, BOOL isInit) = NULL;
+static BOOL cmf_setupHeadPose(id self, SEL _cmd, id frame, id renderer, NSInteger capOri, NSInteger ifOri, BOOL isInit) {
+    BOOL ok = orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
+    static CFAbsoluteTime lastLog = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (isInit || !ok || (now - lastLog) > 2.0) {
+        lastLog = now;
+        id av = (renderer && [renderer respondsToSelector:NSSelectorFromString(@"avatar")]) ? [renderer avatar] : nil;
+        cmf_diag([NSString stringWithFormat:@"pose=%@ init=%d frame=%@ av=%@",
+                  ok ? @"YES" : @"NO", isInit ? 1 : 0, frame ? @"Y" : @"N", av ? NSStringFromClass([av class]) : @"nil"]);
+    }
+    return ok;
+}
+
+typedef struct {
+    int64_t value;
+    int32_t timescale;
+    uint32_t flags;
+    int64_t epoch;
+} CMFTime;
+
+static void (*orig_renderAnimoji)(id self, SEL _cmd, id renderer, CMFTime pts, id frame, id depthData, id completion) = NULL;
+static void cmf_renderAnimoji(id self, SEL _cmd, id renderer, CMFTime pts, id frame, id depthData, id completion) {
+    static int count = 0;
+    static CFAbsoluteTime lastLog = 0;
+    count++;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (count == 1 || (now - lastLog) > 2.0) {
+        lastLog = now;
+        id av = (renderer && [renderer respondsToSelector:NSSelectorFromString(@"avatar")]) ? [renderer avatar] : nil;
+        cmf_diag([NSString stringWithFormat:@"render #%d depth=%@ av=%@",
+                  count, depthData ? @"Y" : @"N", av ? NSStringFromClass([av class]) : @"nil"]);
+    }
+    if (orig_renderAnimoji) {
+        orig_renderAnimoji(self, _cmd, renderer, pts, frame, depthData, completion);
+    }
+}
+
 #pragma mark - Helpers
 
 static BOOL cmf_replaceClassMethod(const char *className, const char *selName, IMP newImp) {
@@ -339,6 +444,8 @@ static void ClipsMemojiFixInit(void) {
     if (cmf_replaceInstanceMethod("AVTUIEnvironment", "storeLocation", (IMP)cmf_storeLocationInstance, NULL)) ok++; else [miss addObject:@"locI"];
     if (cmf_replaceInstanceMethod("AVTUIEnvironment", "imageStoreLocation", (IMP)cmf_storeLocationInstance, NULL)) ok++; else [miss addObject:@"imgL"];
     if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "createNewRendererForPuppet:", (IMP)cmf_createNewRendererForPuppet, (IMP *)&orig_createNewRendererForPuppet)) ok++; else [miss addObject:@"ren"];
+    if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "setupHeadPoseAndBlendShapesForFrame:forRenderer:captureOrientation:interfaceOrientation:isInitialSetup:", (IMP)cmf_setupHeadPose, (IMP *)&orig_setupHeadPose)) ok++; else [miss addObject:@"pose"];
+    if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "renderAnimoji:withPresentationTime:frame:depthData:completionBlock:", (IMP)cmf_renderAnimoji, (IMP *)&orig_renderAnimoji)) ok++; else [miss addObject:@"rnd"];
 
     Class animojiCls = NSClassFromString(@"AVTAnimoji");
     NSString *namesInfo = @"noClass";
@@ -350,7 +457,7 @@ static void ClipsMemojiFixInit(void) {
         namesInfo = @"noSel";
     }
 
-    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/6 miss=[%@] names=%@",
+    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/8 miss=[%@] names=%@",
               ok, [miss componentsJoinedByString:@","], namesInfo]);
 
     // Retry showing the banner once UIKit finishes creating the window
