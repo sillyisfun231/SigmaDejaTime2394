@@ -82,8 +82,9 @@ typedef struct {
 @end
 
 static BOOL gDisableDepthMask = NO;
-static int gFixMode = 0; // 0=base, 1=CEK+arMode=NO, 2=animojiNamed+avatarDidChange, 3=depthAttachment
+static int gFixMode = 0; // 0=base, 1=arMode=NO+_cek, 2=arMode=NO+skipHeadPose, 3=arMode=NO+CEK+noPose+VFXFlush
 static BOOL gPendingFixApply = NO;
+static int gTraceNextFrames = 0;
 static __weak id gLastRenderer = nil;
 static NSString *gLastEffectID = nil;
 
@@ -192,6 +193,7 @@ static void cmf_diag(NSString *msg);
         gDisableDepthMask = !gDisableDepthMask;
     }
     gPendingFixApply = YES;
+    gTraceNextFrames = 4;
     cmf_diag([NSString stringWithFormat:@"FIX=%d dm=%@", gFixMode, gDisableDepthMask ? @"OFF" : @"ON"]);
 }
 @end
@@ -457,10 +459,28 @@ static id cmf_createNewRendererForPuppet(id self, SEL _cmd, id puppet) {
     return origRenderer;
 }
 
+static void (*orig_applyHeadPose)(id self, SEL _cmd, id trackingInfo, BOOL gaze, id pov) = NULL;
+static void cmf_applyHeadPose(id self, SEL _cmd, id trackingInfo, BOOL gaze, id pov) {
+    if (gFixMode == 2 || gFixMode == 3) {
+        return; // Keep avatar at default origin in front of 'camera' while blendShapes still animate face!
+    }
+    if (orig_applyHeadPose) {
+        orig_applyHeadPose(self, _cmd, trackingInfo, gaze, pov);
+    }
+}
+
 static BOOL (*orig_setupHeadPose)(id self, SEL _cmd, id frame, id renderer, NSInteger capOri, NSInteger ifOri, BOOL isInit) = NULL;
 static BOOL cmf_setupHeadPose(id self, SEL _cmd, id frame, id renderer, NSInteger capOri, NSInteger ifOri, BOOL isInit) {
     if (renderer) gLastRenderer = renderer;
-    return orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
+    BOOL ok = orig_setupHeadPose ? orig_setupHeadPose(self, _cmd, frame, renderer, capOri, ifOri, isInit) : NO;
+    if (gTraceNextFrames > 0 && renderer) {
+        id av = [renderer respondsToSelector:@selector(avatar)] ? [renderer avatar] : nil;
+        id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+        id pov = [renderer respondsToSelector:@selector(pointOfView)] ? [renderer pointOfView] : nil;
+        cmf_diag([NSString stringWithFormat:@"POSE ok=%d avN=%@ pov=%@", ok ? 1 : 0,
+                  avN ? [avN description] : @"nil", pov ? [pov description] : @"nil"]);
+    }
+    return ok;
 }
 
 static BOOL cmf_quickCheckNonZero(void *pb) {
@@ -586,46 +606,38 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
 
     if (!dumpedWorld && cur >= 2) {
         dumpedWorld = YES;
-        id rg = [self respondsToSelector:@selector(renderGraph)] ? [self renderGraph] : nil;
-        id lr = [self respondsToSelector:@selector(legacyRenderer)] ? [self legacyRenderer] : nil;
-        id ulr = [self respondsToSelector:@selector(_legacyRenderer)] ? [self _legacyRenderer] : nil;
-        id tech = [self respondsToSelector:@selector(avtRendererTechnique)] ? [self avtRendererTechnique] : nil;
-        id world = [self respondsToSelector:@selector(world)] ? [self world] : nil;
-        id wRoot = (world && [world respondsToSelector:@selector(rootNode)]) ? [world rootNode] : nil;
-        cmf_diag([NSString stringWithFormat:@"STATE rg=%@ lr=%@ _lr=%@ tech=%@ world=%@ root=%@",
-                  rg ? [rg description] : @"nil",
-                  lr ? [lr description] : @"nil",
-                  ulr ? [ulr description] : @"nil",
-                  tech ? [tech description] : @"nil",
-                  world ? [world description] : @"nil",
-                  wRoot ? [wRoot description] : @"nil"]);
-        NSMutableArray<NSString *> *tree = [NSMutableArray array];
-        int budget = 24;
-        cmf_dumpTree(wRoot, 0, &budget, tree);
-        for (NSString *line in tree) {
-            cmf_diag(line);
-        }
+        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
+        id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+        id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
+        cmf_diag([NSString stringWithFormat:@"INIT avN=%@ pov=%@", avN ? [avN description] : @"nil", pov ? [pov description] : @"nil"]);
+
+        Class cls = [self class];
+        Method m1 = class_getInstanceMethod(cls, NSSelectorFromString(@"updateProjectionMatrixForARModeIfNeeded:"));
+        Method m2 = class_getInstanceMethod(cls, NSSelectorFromString(@"setFramingModeForcingPointOfViewUpdate:"));
+        Method m3 = class_getInstanceMethod(cls, NSSelectorFromString(@"faceTrackerDidUpdate:withARFrame:"));
+        cmf_diag([NSString stringWithFormat:@"SIG proj=%s frame=%s ft=%s",
+                  m1 ? method_getTypeEncoding(m1) : "-",
+                  m2 ? method_getTypeEncoding(m2) : "-",
+                  m3 ? method_getTypeEncoding(m3) : "-"]);
     }
 
     if (gPendingFixApply) {
         gPendingFixApply = NO;
-        if (gFixMode == 1) {
+        if (gFixMode == 1 || gFixMode == 2 || gFixMode == 3) {
             if ([self respondsToSelector:@selector(_implementCEKWorkaroundIfNeeded)]) {
                 [self _implementCEKWorkaroundIfNeeded];
             }
-            if ([self respondsToSelector:@selector(setArMode:)]) {
-                [self setArMode:NO];
-            }
-        } else if (gFixMode == 2 && gLastEffectID.length > 0) {
-            Class animojiCls = NSClassFromString(@"AVTAnimoji");
-            if (animojiCls && [animojiCls respondsToSelector:@selector(animojiNamed:)]) {
-                id av = [animojiCls animojiNamed:gLastEffectID];
-                if (av && [self respondsToSelector:@selector(setAvatar:)]) {
-                    [self setAvatar:av];
-                    if ([self respondsToSelector:@selector(avatarDidChange)]) {
-                        [self avatarDidChange];
+            if ((gFixMode == 2 || gFixMode == 3) && gLastEffectID.length > 0) {
+                Class animojiCls = NSClassFromString(@"AVTAnimoji");
+                if (animojiCls && [animojiCls respondsToSelector:@selector(animojiNamed:)]) {
+                    id av = [animojiCls animojiNamed:gLastEffectID];
+                    if (av && [self respondsToSelector:@selector(setAvatar:)]) {
+                        [self setAvatar:av];
                     }
                 }
+            }
+            if ([self respondsToSelector:@selector(setArMode:)]) {
+                [self setArMode:NO];
             }
         } else if (gFixMode == 0) {
             if ([self respondsToSelector:@selector(setArMode:)]) [self setArMode:YES];
@@ -635,38 +647,23 @@ static void cmf_renderAtTime(id self, SEL _cmd, double time, CMFRect viewport, i
         }
     }
 
-    if (gFixMode == 3 && cmdBuf && passDesc) {
-        id dev = [cmdBuf respondsToSelector:@selector(device)] ? [cmdBuf device] : nil;
-        id dTex = cmf_depthTextureForDevice(dev, (NSUInteger)viewport.width, (NSUInteger)viewport.height);
-        id da = [passDesc respondsToSelector:@selector(depthAttachment)] ? [passDesc depthAttachment] : nil;
-        if (dTex && da) {
-            [da setTexture:dTex];
-            [da setLoadAction:2];
-            [da setStoreAction:0];
-            [da setClearDepth:1.0];
-        }
+    if (gTraceNextFrames > 0) {
+        gTraceNextFrames--;
+        id av = [self respondsToSelector:@selector(avatar)] ? [self avatar] : nil;
+        id avN = (av && [av respondsToSelector:@selector(avatarNode)]) ? [av avatarNode] : nil;
+        id pov = [self respondsToSelector:@selector(pointOfView)] ? [self pointOfView] : nil;
+        cmf_diag([NSString stringWithFormat:@"DRAW#%d f=%d avN=%@ pov=%@", cur, gFixMode,
+                  avN ? [avN description] : @"nil", pov ? [pov description] : @"nil"]);
     }
 
-    if (cmdBuf && [cmdBuf respondsToSelector:@selector(addCompletedHandler:)] && (cur <= 2 || gFixMode == 3)) {
-        static int errLogs = 0;
-        if (errLogs < 8) {
-            errLogs++;
-            [cmdBuf addCompletedHandler:^(id buf) {
-                NSUInteger st = [buf respondsToSelector:@selector(status)] ? [buf status] : 0;
-                NSError *err = [buf respondsToSelector:@selector(error)] ? [buf error] : nil;
-                if (err || st != 4) {
-                    cmf_diag([NSString stringWithFormat:@"mtl#%d st=%lu err=%@", cur, (unsigned long)st, err ? err.localizedDescription : @"none"]);
-                }
-            }];
-        }
-    }
-
-    if (gFixMode == 1 || gFixMode == 3) {
+    if (gFixMode == 1 || gFixMode == 2 || gFixMode == 3) {
         Class vfxTx = NSClassFromString(@"VFXTransaction");
-        if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
-        if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        if (gFixMode == 3) {
+            if (vfxTx && [vfxTx respondsToSelector:@selector(flush)]) [vfxTx flush];
+            if ([self respondsToSelector:@selector(updateAtTime:)]) [self updateAtTime:time];
+        }
         if ([self respondsToSelector:@selector(_cek_renderAtTime:enableAntialiasing:viewport:commandBuffer:passDescriptor:)]) {
-            [self _cek_renderAtTime:time enableAntialiasing:NO viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
+            [self _cek_renderAtTime:time enableAntialiasing:(gFixMode == 3 ? NO : YES) viewport:viewport commandBuffer:cmdBuf passDescriptor:passDesc];
             return;
         }
     }
@@ -716,8 +713,9 @@ static void ClipsMemojiFixInit(void) {
     if (cmf_replaceInstanceMethod("JFXAnimojiEffectRenderer", "renderAnimoji:withPresentationTime:frame:depthData:completionBlock:", (IMP)cmf_renderAnimoji, (IMP *)&orig_renderAnimoji)) ok++; else [miss addObject:@"rnd"];
     if (cmf_replaceInstanceMethod("AVTRenderer", "setEnableDepthMask:withFlippedDepth:", (IMP)cmf_setEnableDepthMask, (IMP *)&orig_setEnableDepthMask)) ok++; else [miss addObject:@"dm"];
     if (cmf_replaceInstanceMethod("AVTRenderer", "renderAtTime:viewport:commandBuffer:passDescriptor:", (IMP)cmf_renderAtTime, (IMP *)&orig_renderAtTime)) ok++; else [miss addObject:@"scn"];
+    if (cmf_replaceInstanceMethod("AVTAvatar", "applyHeadPoseWithTrackingInfo:gazeCorrection:pointOfView:", (IMP)cmf_applyHeadPose, (IMP *)&orig_applyHeadPose)) ok++; else [miss addObject:@"hp"];
 
-    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/10 miss=[%@]", ok, [miss componentsJoinedByString:@","]]);
+    cmf_diag([NSString stringWithFormat:@"CMF hooks=%d/11 miss=[%@]", ok, [miss componentsJoinedByString:@","]]);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         cmf_updateBannerOnMain();
